@@ -30,6 +30,9 @@ type StatusPageHandler struct {
 	// only once the page is known to exist and to have a password. Nil (as in
 	// a handler built without the router) means unlimited.
 	login *rateLimiter
+	// figures caches each monitor's uptime figures for the public page (see
+	// statusFiguresCache). Nil means no caching.
+	figures *statusFiguresCache
 }
 
 // maxPasswordFormBytes caps the status page password form body.
@@ -50,7 +53,8 @@ func NewStatusPageHandler(s store.APIStore) *StatusPageHandler {
 	}
 	tmpl := template.Must(template.New("status.html").Funcs(funcMap).ParseFiles("templates/status.html"))
 	pwdTmpl := template.Must(template.ParseFiles("templates/password.html"))
-	return &StatusPageHandler{store: s, tmpl: tmpl, pwdTmpl: pwdTmpl}
+	return &StatusPageHandler{store: s, tmpl: tmpl, pwdTmpl: pwdTmpl,
+		figures: newStatusFiguresCache(statusFiguresTTL, maxStatusFiguresEntries, time.Now)}
 }
 
 type createStatusPageRequest struct {
@@ -445,20 +449,11 @@ func (h *StatusPageHandler) PublicView(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for _, mon := range monitors {
-		uptime, err := h.store.GetUptimePercentage(r.Context(), mon.ID, page.UserID, 24)
-		if err != nil {
-			slog.Warn("failed to get uptime for monitor", "monitor_id", mon.ID, "error", err)
-			uptime = 0
-		}
-		daily, err := h.store.GetDailyUptime(r.Context(), mon.ID, 90)
-		if err != nil {
-			slog.Warn("failed to get daily uptime for monitor", "monitor_id", mon.ID, "error", err)
-			daily = nil
-		}
+		f := h.monitorFigures(r, mon.ID, page.UserID)
 		data.Monitors = append(data.Monitors, statusPageMonitor{
 			Monitor:       mon,
-			UptimePercent: uptime,
-			DailyUptime:   daily,
+			UptimePercent: f.uptime24h,
+			DailyUptime:   f.daily,
 		})
 	}
 
@@ -466,6 +461,33 @@ func (h *StatusPageHandler) PublicView(w http.ResponseWriter, r *http.Request) {
 	if err := h.tmpl.Execute(w, data); err != nil {
 		slog.Error("failed to render status page template", "token", token, "error", err)
 	}
+}
+
+// monitorFigures returns a monitor's 24-hour uptime and 90-day timeline for
+// the public page, from the cache when fresh. A figure that fails is shown as
+// before (0%, no timeline) and nothing is cached, so the next view retries.
+func (h *StatusPageHandler) monitorFigures(r *http.Request, monitorID, ownerID int64) statusFigures {
+	key := statusFiguresKey{monitorID: monitorID, ownerID: ownerID}
+	f, ticket, ok := h.figures.get(key)
+	if ok {
+		return f
+	}
+	failed := false
+	uptime, err := h.store.GetUptimePercentage(r.Context(), monitorID, ownerID, 24)
+	if err != nil {
+		slog.Warn("failed to get uptime for monitor", "monitor_id", monitorID, "error", err)
+		uptime, failed = 0, true
+	}
+	daily, err := h.store.GetDailyUptime(r.Context(), monitorID, 90)
+	if err != nil {
+		slog.Warn("failed to get daily uptime for monitor", "monitor_id", monitorID, "error", err)
+		daily, failed = nil, true
+	}
+	f = statusFigures{uptime24h: uptime, daily: daily}
+	if !failed {
+		h.figures.put(key, f, ticket)
+	}
+	return f
 }
 
 // statusPageTextError writes a small plain-text error for the browser-facing

@@ -35,6 +35,8 @@ func newRouter(s store.APIStore, cfg *config.Config, now func() time.Time) (http
 	statusPages := NewStatusPageHandler(s)
 	// The login limits run inside PublicView, after the page lookup.
 	statusPages.login = limits.statusLogin
+	// A history reset must not leave old figures on public pages.
+	monitors.onHistoryReset = statusPages.figures.forget
 	apiKeys := NewAPIKeyHandler(s)
 	admin := NewAdminHandler(s)
 
@@ -75,6 +77,9 @@ func newRouter(s store.APIStore, cfg *config.Config, now func() time.Time) (http
 	mux.Handle("GET /api/v1/monitors/{id}/uptime/daily", authMW(http.HandlerFunc(monitors.DailyUptime)))
 	mux.Handle("POST /api/v1/monitors/{id}/check", authMW(http.HandlerFunc(monitors.CheckNow)))
 	mux.Handle("POST /api/v1/monitors/{id}/reset", authMW(http.HandlerFunc(monitors.ResetHistory)))
+	// Daily uptime of several monitors at once (dashboard). Outside
+	// /api/v1/monitors/ so it can never be read as a monitor id.
+	mux.Handle("GET /api/v1/uptime/daily", authMW(http.HandlerFunc(monitors.DailyUptimeBatch)))
 
 	// Alert contact routes (protected)
 	mux.Handle("GET /api/v1/alert-contacts", authMW(http.HandlerFunc(alerts.ListContacts)))
@@ -242,7 +247,8 @@ func newPublicLimits(cfg *config.Config, now func() time.Time) *publicLimits {
 		heartbeatSecret: route(denyJSON,
 			rateRule{name: "heartbeat_secret_ip_token", limiter: NewLimiter(10, time.Minute, maxIPKeys, now), key: keyByIPAndToken, refundOnSuccess: true},
 		),
-		// Page views run aggregate queries: 60/min per client with a burst of 60.
+		// Page views: 60/min per client with a burst of 60. The figures they
+		// show are cached per monitor (statusFiguresCache).
 		statusView:  route(denyText, rateRule{name: "status_view_ip", limiter: NewLimiter(60, time.Second, maxIPKeys, now), key: keyByIP}),
 		statusLogin: login,
 		// Verification links are clicked once; tokens are unguessable.

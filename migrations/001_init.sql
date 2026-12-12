@@ -62,6 +62,27 @@ CREATE TABLE IF NOT EXISTS check_results (
 
 CREATE INDEX IF NOT EXISTS idx_check_results_checked_at ON check_results(monitor_id, checked_at);
 
+-- Daily uptime rollup, kept current by the trigger below (see
+-- 008_daily_uptime.sql; keep both identical).
+CREATE TABLE IF NOT EXISTS daily_uptime (
+    monitor_id INTEGER NOT NULL,
+    day TEXT NOT NULL,
+    total_checks INTEGER NOT NULL DEFAULT 0,
+    up_checks INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (monitor_id, day),
+    FOREIGN KEY (monitor_id) REFERENCES monitors(id) ON DELETE CASCADE
+) WITHOUT ROWID;
+
+CREATE TRIGGER IF NOT EXISTS check_results_daily_uptime
+AFTER INSERT ON check_results
+BEGIN
+    INSERT INTO daily_uptime (monitor_id, day, total_checks, up_checks)
+    VALUES (NEW.monitor_id, substr(NEW.checked_at, 1, 10), 1, NEW.status = 'up')
+    ON CONFLICT (monitor_id, day) DO UPDATE SET
+        total_checks = total_checks + 1,
+        up_checks = up_checks + excluded.up_checks;
+END;
+
 -- Alert contacts
 CREATE TABLE IF NOT EXISTS alert_contacts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

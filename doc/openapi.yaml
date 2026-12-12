@@ -672,8 +672,30 @@ components:
           example: 99.95
         total_checks:
           type: integer
-          description: Total number of checks performed that day.
+          description: |
+            Total number of checks performed that day. A day without checks
+            (no data, or before the monitor existed) has 0 and a percentage of
+            100. Days are UTC. Counts are kept per day for at least 366 days
+            (longer if `RETENTION_DAYS` is longer), also after the raw check
+            results of the day were pruned.
           example: 288
+
+    MonitorDailyUptime:
+      type: object
+      description: The daily uptime timeline of one monitor.
+      required:
+        - monitor_id
+        - daily
+      properties:
+        monitor_id:
+          type: integer
+          description: ID of the monitor.
+          example: 42
+        daily:
+          type: array
+          description: One entry per UTC day, the oldest first, ending today.
+          items:
+            $ref: "#/components/schemas/DailyUptime"
 
     APIKey:
       type: object
@@ -1215,6 +1237,95 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+
+  /api/v1/uptime/daily:
+    get:
+      operationId: getDailyUptimeBatch
+      tags: [Monitors]
+      summary: Get daily uptime of several monitors
+      description: |
+        Returns the day-by-day uptime of the caller's monitors in one
+        response: all of them, or those listed in `ids`. Each timeline is the
+        same as `GET /api/v1/monitors/{id}/uptime/daily` returns for that
+        monitor (same `days` default and clamping, one entry per UTC day, the
+        oldest first, ending today). Monitors are ordered by ascending id,
+        including monitors without any check (every day 100% with 0 checks).
+
+        One answer holds at most 100,000 day entries (number of monitors
+        times `days`, after clamping; for example 3,333 monitors at 30 days,
+        1,111 at 90, 273 at 365), under 8 MB of JSON. A larger
+        request, with or without `ids`, is refused with 400: ask for fewer
+        days or list fewer monitors in `ids`. This check comes before the
+        ownership check of `ids`.
+      parameters:
+        - name: days
+          in: query
+          description: |
+            Number of days per timeline. Missing or not an integer: 90; values
+            are clamped to 1-365. The response echoes the effective value.
+          schema:
+            type: integer
+            default: 90
+            minimum: 1
+            maximum: 365
+            example: 30
+        - name: ids
+          in: query
+          description: |
+            Comma-separated monitor ids (the parameter may also be repeated).
+            Duplicates are ignored, at most 500 distinct ids. Absent: all of
+            the caller's monitors. Present but empty: no monitors (an empty
+            list). If any id is not one of the caller's monitors the whole
+            request fails with 404.
+          schema:
+            type: string
+            example: "42,43,57"
+      responses:
+        "200":
+          description: Daily uptime of the monitors.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [days, monitors]
+                properties:
+                  days:
+                    type: integer
+                    description: Number of days covered (after clamping).
+                    example: 30
+                  monitors:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/MonitorDailyUptime"
+        "400":
+          description: |
+            `ids` is not a comma-separated list of positive integers
+            (`invalid ids: expected comma-separated monitor ids`), lists more
+            than 500 ids (`too many ids (at most 500)`), or the answer would
+            exceed 100,000 day entries (`too much data: monitors x days
+            exceeds 100000 daily entries; request fewer days or list monitors
+            with ids`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              examples:
+                invalidIds:
+                  value:
+                    error: "invalid ids: expected comma-separated monitor ids"
+                tooMuchData:
+                  value:
+                    error: "too much data: monitors x days exceeds 100000 daily entries; request fewer days or list monitors with ids"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: A listed monitor does not exist or belongs to another user.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: "monitor not found"
 
   # ---------- Alert Contacts ----------
   /api/v1/alert-contacts:

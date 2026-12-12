@@ -13,6 +13,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -1153,6 +1154,13 @@ func (s *SQLiteStore) ResetMonitorHistory(ctx context.Context, id, userID int64)
 		"DELETE FROM check_results WHERE monitor_id = ?", id,
 	); err != nil {
 		return fmt.Errorf("delete check results: %w", err)
+	}
+
+	// The rollup of the deleted results (the trigger only adds).
+	if _, err := tx.ExecContext(ctx,
+		"DELETE FROM daily_uptime WHERE monitor_id = ?", id,
+	); err != nil {
+		return fmt.Errorf("delete daily uptime: %w", err)
 	}
 
 	if _, err := tx.ExecContext(ctx,
@@ -2377,64 +2385,207 @@ func (s *SQLiteStore) AddToWaitlist(ctx context.Context, email string) error {
 // Daily Uptime
 // ---------------------------------------------------------------------------
 
+// Daily uptime is read from the daily_uptime rollup (migration 008): one row
+// per monitor and UTC day ('YYYY-MM-DD', the first 10 characters of
+// checked_at) with the number of checks and of 'up' checks. A trigger on
+// check_results adds every inserted result to its day in the same statement,
+// so today's row is always current and the rollup equals the aggregation of
+// the raw rows for every day the pruner has not touched.
+// ResetMonitorHistory deletes the monitor's rows, deleting a monitor
+// cascades, and PruneCheckResults leaves the rollup alone: a pruned day keeps
+// the counts its raw rows had (PruneDailyUptime deletes rollup rows past
+// max(RETENTION_DAYS, DailyUptimeMinKeepDays)).
+
+const dayFormat = "2006-01-02"
+
+// dayCounts are the counts of one rollup row.
+type dayCounts struct{ total, up int }
+
+// dailyWindow returns the first and last day (UTC) of a timeline of days
+// days ending today. With days < 1 the first day is after the last.
+func dailyWindow(now time.Time, days int) (first, last string) {
+	return now.AddDate(0, 0, -days+1).Format(dayFormat), now.Format(dayFormat)
+}
+
+// fillDaily builds the timeline of days days ending today from the counts by
+// day: one entry per day, the oldest first; a day without checks is 100%
+// with total_checks 0 (as before the rollup existed). nil when days < 1.
+func fillDaily(now time.Time, days int, byDay map[string]dayCounts) []model.DailyUptime {
+	start := now.AddDate(0, 0, -days+1)
+	var result []model.DailyUptime
+	for d := start; !d.After(now); d = d.AddDate(0, 0, 1) {
+		date := d.Format(dayFormat)
+		c := byDay[date]
+		pct := 100.0
+		if c.total > 0 {
+			pct = float64(c.up) / float64(c.total) * 100.0
+		}
+		result = append(result, model.DailyUptime{Date: date, Percentage: pct, TotalChecks: c.total})
+	}
+	return result
+}
+
+// GetDailyUptime returns the monitor's timeline of days days ending today
+// (UTC), from the rollup: at most days rows, one primary key range.
 func (s *SQLiteStore) GetDailyUptime(ctx context.Context, monitorID int64, days int) ([]model.DailyUptime, error) {
-	daysParam := fmt.Sprintf("-%d", days)
+	now := time.Now().UTC()
+	first, last := dailyWindow(now, days)
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT
-			substr(checked_at, 1, 10) as date,
-			COUNT(*) as total,
-			SUM(CASE WHEN status = 'up' THEN 1 ELSE 0 END) as up_count
-		FROM check_results
-		WHERE monitor_id = ?
-			AND checked_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ? || ' days')
-		GROUP BY substr(checked_at, 1, 10)
-		ORDER BY date`,
-		monitorID, daysParam,
+		`SELECT day, total_checks, up_checks FROM daily_uptime
+		WHERE monitor_id = ? AND day >= ? AND day <= ?`,
+		monitorID, first, last,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("get daily uptime: %w", err)
 	}
 	defer rows.Close()
 
-	dataByDate := make(map[string]model.DailyUptime)
+	byDay := make(map[string]dayCounts)
 	for rows.Next() {
-		var date string
-		var total, upCount int
-		if err := rows.Scan(&date, &total, &upCount); err != nil {
+		var day string
+		var c dayCounts
+		if err := rows.Scan(&day, &c.total, &c.up); err != nil {
 			return nil, err
 		}
-		pct := 100.0
-		if total > 0 {
-			pct = float64(upCount) / float64(total) * 100.0
+		byDay[day] = c
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return fillDaily(now, days, byDay), nil
+}
+
+// GetDailyUptimeForUser returns the timelines of the user's monitors (all
+// of them when monitorIDs is nil, otherwise those listed), ordered by
+// monitor id, in one query: the user's monitors (idx_monitors_user_id), each
+// joined with at most days rollup rows. A listed monitor that does not exist
+// or is another user's gives ErrMonitorNotFound. With maxEntries > 0, an
+// answer of more than maxEntries day entries (monitors x days) gives
+// ErrTooManyDailyEntries: for listed monitors before any query, for all
+// monitors as soon as the rows read reach one monitor too many, so the rows
+// read and the entries built stay within the bound.
+func (s *SQLiteStore) GetDailyUptimeForUser(ctx context.Context, userID int64, monitorIDs []int64, days, maxEntries int) ([]MonitorDailyUptime, error) {
+	tooMany := func(monitors int) bool {
+		return maxEntries > 0 && days > 0 && monitors > maxEntries/days
+	}
+	now := time.Now().UTC()
+	first, last := dailyWindow(now, days)
+
+	query := `SELECT m.id, d.day, d.total_checks, d.up_checks
+		FROM monitors m
+		LEFT JOIN daily_uptime d ON d.monitor_id = m.id AND d.day >= ? AND d.day <= ?
+		WHERE m.user_id = ?`
+	args := []any{first, last, userID}
+	want := map[int64]bool{}
+	if monitorIDs != nil {
+		if len(monitorIDs) == 0 {
+			return []MonitorDailyUptime{}, nil
 		}
-		dataByDate[date] = model.DailyUptime{
-			Date:        date,
-			Percentage:  pct,
-			TotalChecks: total,
+		for _, id := range monitorIDs {
+			want[id] = true
+		}
+		if tooMany(len(want)) {
+			return nil, ErrTooManyDailyEntries
+		}
+		query += " AND m.id IN (" + strings.TrimSuffix(strings.Repeat("?,", len(want)), ",") + ")"
+		for id := range want {
+			args = append(args, id)
+		}
+	}
+	// Rows come in (monitor, day) order straight from idx_monitors_user_id
+	// and the rollup's primary key (no sort), so each monitor's timeline is
+	// filled in place as its rows arrive.
+	query += " ORDER BY m.id, d.day"
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("get daily uptime for user: %w", err)
+	}
+	defer rows.Close()
+
+	// Every timeline starts as a copy of the empty one (the date strings are
+	// shared); a rollup row overwrites its day.
+	empty := fillDaily(now, days, nil)
+	dayIndex := make(map[string]int, len(empty))
+	for i, d := range empty {
+		dayIndex[d.Date] = i
+	}
+	out := []MonitorDailyUptime{}
+	for rows.Next() {
+		var id int64
+		var day sql.NullString
+		var total, up sql.NullInt64
+		if err := rows.Scan(&id, &day, &total, &up); err != nil {
+			return nil, err
+		}
+		if len(out) == 0 || out[len(out)-1].MonitorID != id {
+			if tooMany(len(out) + 1) {
+				return nil, ErrTooManyDailyEntries
+			}
+			out = append(out, MonitorDailyUptime{MonitorID: id, Daily: slices.Clone(empty)})
+		}
+		if !day.Valid {
+			continue
+		}
+		if i, ok := dayIndex[day.String]; ok && total.Int64 > 0 {
+			out[len(out)-1].Daily[i].TotalChecks = int(total.Int64)
+			out[len(out)-1].Daily[i].Percentage = float64(up.Int64) / float64(total.Int64) * 100.0
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	if monitorIDs != nil && len(out) != len(want) {
+		return nil, ErrMonitorNotFound
+	}
+	return out, nil
+}
 
-	// Fill in missing days
-	now := time.Now().UTC()
-	start := now.AddDate(0, 0, -days+1)
-	var result []model.DailyUptime
-	for d := start; !d.After(now); d = d.AddDate(0, 0, 1) {
-		dateStr := d.Format("2006-01-02")
-		if entry, ok := dataByDate[dateStr]; ok {
-			result = append(result, entry)
-		} else {
-			result = append(result, model.DailyUptime{
-				Date:        dateStr,
-				Percentage:  100.0,
-				TotalChecks: 0,
-			})
+// PruneDailyUptime deletes rollup rows of days before
+// max(retentionDays, DailyUptimeMinKeepDays) days ago, so every day that
+// still has raw check results keeps its row. The rollup is small (one row
+// per monitor and day); the monitors with old rows are listed first
+// (read-only), then deleted one monitor (a primary key range) per statement.
+// Returns the number of rows deleted, also when it stops early; retention
+// below 1 is refused, as for the other prune methods.
+func (s *SQLiteStore) PruneDailyUptime(ctx context.Context, retentionDays int) (int64, error) {
+	if retentionDays < 1 {
+		return 0, fmt.Errorf("prune daily uptime: retention of %d days refused (must be at least 1)", retentionDays)
+	}
+	cutoff := time.Now().UTC().AddDate(0, 0, -max(retentionDays, DailyUptimeMinKeepDays)).Format(dayFormat)
+
+	rows, err := s.db.QueryContext(ctx, "SELECT DISTINCT monitor_id FROM daily_uptime WHERE day < ?", cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("prune daily uptime: %w", err)
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("prune daily uptime: %w", err)
 		}
+		ids = append(ids, id)
+	}
+	err = rows.Err()
+	rows.Close() // before the deletes: never hold a cursor while asking for a connection
+	if err != nil {
+		return 0, fmt.Errorf("prune daily uptime: %w", err)
 	}
 
-	return result, nil
+	var total int64
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		res, err := s.db.ExecContext(ctx, "DELETE FROM daily_uptime WHERE monitor_id = ? AND day < ?", id, cutoff)
+		if err != nil {
+			return total, fmt.Errorf("prune daily uptime: %w", err)
+		}
+		n, _ := res.RowsAffected()
+		total += n
+	}
+	return total, nil
 }
 
 // ---------------------------------------------------------------------------

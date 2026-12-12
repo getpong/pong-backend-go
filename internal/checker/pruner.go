@@ -60,9 +60,10 @@ func (p *Pruner) Done() <-chan struct{} {
 	return p.done
 }
 
-// prune deletes expired check results, then expired alert logs. The store
-// deletes in short batches and stops when ctx is canceled (shutdown); what is
-// left is deleted by the next run, so a canceled run is not an error.
+// prune deletes expired check results, then expired alert logs, then old
+// daily uptime rows. The store deletes in short batches and stops when ctx is
+// canceled (shutdown); what is left is deleted by the next run, so a canceled
+// run is not an error.
 func (p *Pruner) prune(ctx context.Context) {
 	start := time.Now()
 	results, err := p.store.PruneCheckResults(ctx, p.retentionDays)
@@ -72,7 +73,15 @@ func (p *Pruner) prune(ctx context.Context) {
 
 	start = time.Now()
 	logs, err := p.store.PruneAlertLogs(ctx, p.retentionDays)
-	p.report("alert logs", logs, err, start)
+	if !p.report("alert logs", logs, err, start) {
+		return
+	}
+
+	// The daily uptime rollup outlives the raw results (see
+	// store.DailyUptimeMinKeepDays).
+	start = time.Now()
+	days, err := p.store.PruneDailyUptime(ctx, p.retentionDays)
+	p.report("daily uptime", days, err, start)
 }
 
 // report logs the outcome of one prune step and reports whether to go on.

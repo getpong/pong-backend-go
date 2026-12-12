@@ -57,9 +57,15 @@ curl -X POST http://localhost:8080/api/v1/monitors \
 curl http://localhost:8080/api/v1/monitors/1/uptime \
   -H "Authorization: Bearer $ADMIN_API_KEY"
 
+# Daily uptime of all your monitors for the last 30 days, in one request
+curl "http://localhost:8080/api/v1/uptime/daily?days=30" \
+  -H "Authorization: Bearer $ADMIN_API_KEY"
+
 # Heartbeat ping (public, no auth)
 curl http://localhost:8080/api/v1/heartbeat/YOUR_TOKEN
 ```
+
+Daily uptime timelines (`GET /api/v1/monitors/{id}/uptime/daily`, `GET /api/v1/uptime/daily` and the public status pages) use UTC days. `GET /api/v1/uptime/daily` returns the timelines of all your monitors, or of those listed in `ids` (`?ids=1,2,3`, at most 500), ordered by monitor id, each exactly as the per-monitor endpoint returns it (`days` defaults to 90 and is clamped to 1-365); it answers `404` if a listed monitor is not yours. One answer holds at most 100,000 day entries (monitors × days: for example 3,333 monitors at 30 days, 1,111 at 90, 273 at 365), under 8 MB of JSON; a larger request, with or without `ids`, answers `400` (`too much data: ...`): ask for fewer days or split the monitors with `ids`. A day without checks shows 100% with `total_checks: 0`.
 
 Full API documentation: [docs.getpong.dev](https://docs.getpong.dev)
 
@@ -231,6 +237,10 @@ The HTTP server also closes connections that do not send their request headers w
 
 Earlier versions deleted everything in one statement that scanned the whole `check_results` table while holding the write lock. Once the table had a few million rows this took longer than the 5 second lock timeout, and check results written meanwhile failed and were lost (`failed to save check result ... database is locked`). Measured on a laptop SSD with 8.6 million check results (300 monitors, 120 days) and 100 check results written per second: the old daily prune held the lock for 3.3 to 4.8 seconds (3.5 seconds even with nothing to delete), and deleting a 30-day backlog (2.2 million rows) held it for 6 to 12 seconds, during which inserts failed. The batched pruner takes 1.3 seconds for the daily prune and 37 seconds for that backlog; no insert failed and the slowest one waited under 350 ms (35 ms without pruning). Slower disks (small cloud volumes) make each batch and the whole prune slower; the pause between batches grows with the batch time, so writers keep at least half of the time.
 
+**Daily uptime.** Uptime timelines are read from a small table with one row per monitor and UTC day (number of checks and of successful ones), updated in the same transaction as every check result, so a timeline reads at most one row per day instead of every check of the period. These rows are kept for `RETENTION_DAYS` or 366 days, whichever is longer, even after the check results of that day were pruned: with `RETENTION_DAYS` shorter than the timeline (for example 30 days with the 90-day status page), days older than the retention keep showing their real uptime and number of checks instead of 100% with 0 checks. Days whose check results were deleted before the upgrade cannot be recovered and still show 100% with 0 checks, and the day at the retention boundary, partly pruned at upgrade time, shows only the checks that were left. Resetting a monitor's history deletes its daily rows too. With pruning disabled (`RETENTION_DAYS=0`) they are kept forever, like everything else.
+
+**Public status pages** cache each monitor's 24-hour uptime and 90-day timeline for 30 seconds (at most 1024 monitors, about 5 MB), so a page viewed often costs two small queries per view. Changes to the page (name, description, password, monitors) and to monitors (name, status, pause) show at once; a history reset shows at once; new check results show within 30 seconds. Passwords and sessions are checked on every view as before.
+
 **Durability (`SQLITE_SYNCHRONOUS`).** The database runs in WAL mode with `synchronous=NORMAL` by default (earlier versions used SQLite's default, `FULL`):
 
 - `NORMAL`: a commit is written to the WAL file but not fsynced. The WAL is fsynced at each checkpoint: SQLite checkpoints on its own after about 4 MB of WAL (1000 pages), which a quiet server can take hours to write, so the server also checkpoints every minute. If the process crashes or is killed, nothing committed is lost. If the machine loses power or the OS crashes, the commits made since the last checkpoint may be rolled back: normally up to about one minute of writes (check results, but also monitor, contact and API key changes and email verifications made in that minute); a commit made while a read that started before it was still running waits for the next checkpoint after that read. The database is never corrupted.
@@ -246,6 +256,35 @@ Upgrading:
 - `RETENTION_DAYS=0` now disables pruning instead of deleting all history.
 - On shutdown the server waits up to 10 seconds for in-flight HTTP requests, then up to 10 seconds for the scheduler, alerter, pruner (which finishes its current batch: at most the 5 second lock timeout plus the batch) and the checkpointer, then exits. Docker sends `SIGKILL` 10 seconds after `SIGTERM` by default (`stop_grace_period` in Compose, `--stop-timeout` for `docker run`); being killed at that point is safe for the database (committed data is kept, unfinished transactions roll back), set 25s or more to let the server finish cleanly.
 - The migration `007_drop_redundant_check_results_index.sql` runs automatically at startup and drops the index `idx_check_results_monitor_id`, which duplicated the `(monitor_id, checked_at)` index. On a large database it delays startup by a few seconds (2.3 seconds for 8.6 million check results on a laptop SSD, longer on slow disks); the freed space is reused by new rows, the file does not shrink (run `VACUUM` offline if you want the space back). The first prune after the upgrade may run for a while if a backlog accumulated (for example because earlier prunes failed); it runs in the background.
+- The migration `008_daily_uptime.sql` runs automatically at the first start after the upgrade and builds the daily uptime table from the existing check results. The server does not serve requests or run checks until it is done: 4.5 to 6.5 seconds for 5.2 million check results on a laptop SSD, so roughly 8 to 12 seconds for 9 million (extrapolated, not measured; slower disks take longer). It sorts the results in SQLite temporary files: about 42 bytes per check result were measured (125 MB for 3 million on a laptop SSD), so plan for about 400 MB per 9 million. They go to the directory in `SQLITE_TMPDIR`, else `TMPDIR`, else `/var/tmp`, `/usr/tmp`, `/tmp` (the first writable one); set `SQLITE_TMPDIR` to put them on a disk with room (for Docker, a mounted volume). They are deleted when the migration ends. Its own new table is small (one row per monitor and day). It runs in one transaction: if the server is stopped or killed meanwhile, or the temporary files cannot be written (disk full), nothing is kept, the server logs `failed to run migrations` and exits, and the next start runs it again from the beginning (checked with a write failure during the sort: database intact, the restart completed it). Heartbeat pings sent while it runs fail as during any restart.
+- Downgrading after this upgrade and upgrading again: the previous version keeps working on the upgraded database (the trigger keeps filling the daily uptime table), but its history reset does not clear that table, and the migration does not run a second time. If you reset a monitor's history while downgraded, its timeline keeps the counts from before the reset (plus the new ones) for up to 366 days. To repair, stop the server and run on the database file (`DATABASE_PATH`) either, for one monitor (`7` here):
+
+  ```sql
+  BEGIN;
+  DELETE FROM daily_uptime WHERE monitor_id = 7;
+  INSERT INTO daily_uptime (monitor_id, day, total_checks, up_checks)
+  SELECT monitor_id, substr(checked_at, 1, 10), COUNT(*), SUM(status = 'up')
+  FROM check_results WHERE monitor_id = 7
+  GROUP BY monitor_id, substr(checked_at, 1, 10);
+  COMMIT;
+  ```
+
+  or for all monitors (as long as the migration takes):
+
+  ```sql
+  BEGIN;
+  DELETE FROM daily_uptime;
+  INSERT INTO daily_uptime (monitor_id, day, total_checks, up_checks)
+  SELECT monitor_id, substr(checked_at, 1, 10), COUNT(*), SUM(status = 'up')
+  FROM check_results NOT INDEXED
+  WHERE monitor_id IN (SELECT id FROM monitors)
+  GROUP BY monitor_id, substr(checked_at, 1, 10);
+  COMMIT;
+  ```
+
+  A rebuild can only use the check results still stored: days older than `RETENTION_DAYS` lose their counts and show 100% with 0 checks again.
+- After the upgrade, check results take slightly longer to write (one more row update in the same transaction: on a laptop SSD a scheduler result went from about 52 to 70 microseconds, a heartbeat ping from 26 to 38); the daily uptime timelines and status pages no longer read the check results of every day of the period.
+- Timelines for days older than `RETENTION_DAYS` now show the uptime recorded for those days (see Daily uptime above) once the upgraded server has seen them; for days still inside `RETENTION_DAYS` the values are unchanged.
 - The `-wal` file next to the database no longer grows with the size of a prune: deleting a 2.2 million row backlog in one statement grew it to about 190 MB, the batched prune keeps it between 10 and 45 MB (SQLite does not shrink it afterwards while the server runs).
 
 ## Configuration

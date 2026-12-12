@@ -77,7 +77,31 @@ type AlerterStore interface {
 type PrunerStore interface {
 	PruneCheckResults(ctx context.Context, retentionDays int) (int64, error)
 	PruneAlertLogs(ctx context.Context, retentionDays int) (int64, error)
+	// PruneDailyUptime deletes daily uptime rows older than
+	// max(retentionDays, DailyUptimeMinKeepDays) days: the rollup outlives
+	// the raw check results it was built from, up to the longest timeline
+	// the API serves.
+	PruneDailyUptime(ctx context.Context, retentionDays int) (int64, error)
 }
+
+// DailyUptimeMinKeepDays is the shortest time daily uptime rows are kept,
+// whatever RETENTION_DAYS says: the longest timeline the API serves is 365
+// days (today and the 364 before), plus a spare day.
+const DailyUptimeMinKeepDays = 366
+
+// MonitorDailyUptime is the daily uptime timeline of one monitor.
+type MonitorDailyUptime struct {
+	MonitorID int64               `json:"monitor_id"`
+	Daily     []model.DailyUptime `json:"daily"`
+}
+
+// ErrMonitorNotFound is returned by GetDailyUptimeForUser when a requested
+// monitor does not exist or belongs to another user.
+var ErrMonitorNotFound = errors.New("monitor not found")
+
+// ErrTooManyDailyEntries is returned by GetDailyUptimeForUser when the
+// answer would hold more day entries (monitors x days) than allowed.
+var ErrTooManyDailyEntries = errors.New("too many daily uptime entries")
 
 // APIStore is consumed by the API handlers and middleware. It covers all
 // CRUD operations exposed through the REST API.
@@ -109,7 +133,17 @@ type APIStore interface {
 	// Check results & uptime
 	ListCheckResults(ctx context.Context, monitorID, userID int64, limit, offset int) ([]model.CheckResult, int, error)
 	GetUptimePercentage(ctx context.Context, monitorID, userID int64, hours int) (float64, error)
+	// GetDailyUptime returns one entry per UTC day, the oldest first, from
+	// days-1 days ago to today, read from the daily_uptime rollup. It does
+	// not check ownership.
 	GetDailyUptime(ctx context.Context, monitorID int64, days int) ([]model.DailyUptime, error)
+	// GetDailyUptimeForUser returns the timelines (as GetDailyUptime) of the
+	// user's monitors, ordered by monitor id, in one query: all of them when
+	// monitorIDs is nil, otherwise exactly those (duplicates ignored), or
+	// ErrMonitorNotFound if any of them is not the user's. With maxEntries >
+	// 0 it returns ErrTooManyDailyEntries, without building the answer, when
+	// monitors x days would exceed maxEntries.
+	GetDailyUptimeForUser(ctx context.Context, userID int64, monitorIDs []int64, days, maxEntries int) ([]MonitorDailyUptime, error)
 
 	// Heartbeat
 	GetMonitorByHeartbeatToken(ctx context.Context, token string) (*model.Monitor, error)

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 
 	"fmt"
 	"path/filepath"
@@ -285,6 +286,40 @@ func TestEveryStoreMethodWorksWithOneConnection(t *testing.T) {
 		{"GetUptimePercentage", func(ctx context.Context) error { _, err := s.GetUptimePercentage(ctx, mons[0], uid, 24); return err }},
 		{"GetUptimePercentage", func(ctx context.Context) error { _, err := s.GetUptimePercentage(ctx, mons[2], uid, 24); return err }}, // no results
 		{"GetDailyUptime", func(ctx context.Context) error { _, err := s.GetDailyUptime(ctx, mons[0], 7); return err }},
+		{"GetDailyUptimeForUser", func(ctx context.Context) error { // all monitors: with and without rollup rows
+			all, err := s.GetDailyUptimeForUser(ctx, uid, nil, 7, 0)
+			if err != nil {
+				return err
+			}
+			checks := func(m MonitorDailyUptime) (n int) {
+				for _, d := range m.Daily {
+					n += d.TotalChecks
+				}
+				return n
+			}
+			return expect(len(all) == 3 && len(all[0].Daily) == 7 && checks(all[0]) > 0 && checks(all[2]) == 0,
+				"timelines %+v", all)
+		}},
+		{"GetDailyUptimeForUser", func(ctx context.Context) error { // listed, then another user's
+			some, err := s.GetDailyUptimeForUser(ctx, uid, mons[:2], 120, 0)
+			if err != nil {
+				return err
+			}
+			if err := expect(len(some) == 2 && len(some[1].Daily) == 120, "timelines %+v", some); err != nil {
+				return err
+			}
+			_, err = s.GetDailyUptimeForUser(ctx, uid2, mons[:1], 7, 0)
+			if err := expect(errors.Is(err, ErrMonitorNotFound), "another user's monitor: %v", err); err != nil {
+				return err
+			}
+			// Over the entry bound: listed (no query), then all (stops mid-read).
+			_, err = s.GetDailyUptimeForUser(ctx, uid, mons, 7, 20)
+			if err := expect(errors.Is(err, ErrTooManyDailyEntries), "listed over the bound: %v", err); err != nil {
+				return err
+			}
+			_, err = s.GetDailyUptimeForUser(ctx, uid, nil, 7, 20)
+			return expect(errors.Is(err, ErrTooManyDailyEntries), "all over the bound: %v", err)
+		}},
 		{"GetAlertContactsForMonitor", func(ctx context.Context) error {
 			acs, err := s.GetAlertContactsForMonitor(ctx, mons[0])
 			if err != nil {
@@ -310,6 +345,22 @@ func TestEveryStoreMethodWorksWithOneConnection(t *testing.T) {
 				return err
 			}
 			return expect(n == 60, "pruned %d", n)
+		}},
+		{"InsertCheckResult", func(ctx context.Context) error { // rollup rows past DailyUptimeMinKeepDays
+			for _, mid := range mons[:2] {
+				if err := s.InsertCheckResult(ctx, &model.CheckResult{MonitorID: mid, Status: "up", Region: "default",
+					CheckedAt: now.AddDate(0, 0, -DailyUptimeMinKeepDays-10)}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}},
+		{"PruneDailyUptime", func(ctx context.Context) error {
+			n, err := s.PruneDailyUptime(ctx, 90)
+			if err != nil {
+				return err
+			}
+			return expect(n == 2, "pruned %d", n)
 		}},
 		{"PruneAlertLogs", func(ctx context.Context) error {
 			n, err := s.PruneAlertLogs(ctx, 90)

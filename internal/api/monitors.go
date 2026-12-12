@@ -1,9 +1,11 @@
 package api
 
 import (
+	"bufio"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -217,6 +219,11 @@ var validDnsRecordTypes = map[string]bool{
 type MonitorHandler struct {
 	store store.APIStore
 	cfg   *config.Config
+	// onHistoryReset, when set, is called after a monitor's history was
+	// reset (the router drops the status page figures cached for it).
+	onHistoryReset func(monitorID int64)
+	// maxDailyEntries overrides maxDailyUptimeEntries when > 0 (tests).
+	maxDailyEntries int
 }
 
 // NewMonitorHandler creates a new MonitorHandler.
@@ -941,6 +948,100 @@ func (h *MonitorHandler) DailyUptime(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, map[string]any{"monitor_id": id, "days": days, "daily": data})
 }
 
+// Bounds of DailyUptimeBatch: at most maxDailyUptimeIDs listed ids, and at
+// most maxDailyUptimeEntries day entries (monitors x days) in one answer,
+// listed or not: 3,333 monitors at 30 days, 1,111 at 90, 273 at 365. A full
+// answer is under 8 MB of JSON.
+const (
+	maxDailyUptimeIDs     = 500
+	maxDailyUptimeEntries = 100_000
+)
+
+// DailyUptimeBatch returns the daily uptime timelines of several of the
+// caller's monitors in one response (GET /api/v1/uptime/daily): all of them,
+// or those in the ids parameter (comma-separated, may be repeated; present
+// but empty means none). Same days parameter, clamp and per-day entries as
+// DailyUptime; monitors are ordered by id. 404 if any listed monitor is
+// missing or another user's (as DailyUptime), 400 for a malformed or too
+// long ids list, or when monitors x days exceeds the entry bound.
+func (h *MonitorHandler) DailyUptimeBatch(w http.ResponseWriter, r *http.Request) {
+	userID := UserIDFromContext(r.Context())
+
+	var ids []int64 // nil: all monitors
+	if raw, ok := r.URL.Query()["ids"]; ok {
+		ids = []int64{}
+		seen := map[int64]bool{}
+		for _, v := range raw {
+			for _, part := range strings.Split(v, ",") {
+				part = strings.TrimSpace(part)
+				if part == "" {
+					continue
+				}
+				id, err := strconv.ParseInt(part, 10, 64)
+				if err != nil || id < 1 {
+					respondError(w, http.StatusBadRequest, "invalid ids: expected comma-separated monitor ids")
+					return
+				}
+				if !seen[id] {
+					seen[id] = true
+					ids = append(ids, id)
+				}
+			}
+		}
+		if len(ids) > maxDailyUptimeIDs {
+			respondError(w, http.StatusBadRequest, fmt.Sprintf("too many ids (at most %d)", maxDailyUptimeIDs))
+			return
+		}
+	}
+
+	days := queryIntClamped(r, "days", defaultDailyUptimeDays, 1, maxDailyUptimeDays)
+
+	maxEntries := h.maxDailyEntries
+	if maxEntries <= 0 {
+		maxEntries = maxDailyUptimeEntries
+	}
+	data, err := h.store.GetDailyUptimeForUser(r.Context(), userID, ids, days, maxEntries)
+	if errors.Is(err, store.ErrMonitorNotFound) {
+		respondError(w, http.StatusNotFound, "monitor not found")
+		return
+	}
+	if errors.Is(err, store.ErrTooManyDailyEntries) {
+		respondError(w, http.StatusBadRequest, fmt.Sprintf(
+			"too much data: monitors x days exceeds %d daily entries; request fewer days or list monitors with ids", maxEntries))
+		return
+	}
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to get daily uptime")
+		return
+	}
+
+	writeDailyUptimeBatch(w, days, data)
+}
+
+// writeDailyUptimeBatch writes {"days":N,"monitors":[...]} one monitor at a
+// time through a small buffer, byte for byte what respondJSON would write,
+// without first encoding the whole answer (under 8 MB) in memory.
+func writeDailyUptimeBatch(w http.ResponseWriter, days int, data []store.MonitorDailyUptime) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	bw := bufio.NewWriterSize(w, 32<<10)
+	fmt.Fprintf(bw, `{"days":%d,"monitors":[`, days)
+	for i := range data {
+		if i > 0 {
+			bw.WriteByte(',')
+		}
+		b, err := json.Marshal(&data[i])
+		if err != nil {
+			return
+		}
+		if _, err := bw.Write(b); err != nil {
+			return // client gone
+		}
+	}
+	bw.WriteString("]}\n")
+	bw.Flush()
+}
+
 // ResetHistory wipes all check results, alert logs, and resets monitor state
 // (status=unknown, consecutive_fails=0, last_checked_at=NULL, ssl_expiry_at=NULL).
 // Destructive — caller should confirm with the user before calling.
@@ -956,6 +1057,9 @@ func (h *MonitorHandler) ResetHistory(w http.ResponseWriter, r *http.Request) {
 	if err := h.store.ResetMonitorHistory(r.Context(), id, userID); err != nil {
 		respondError(w, http.StatusNotFound, "monitor not found")
 		return
+	}
+	if h.onHistoryReset != nil {
+		h.onHistoryReset(id)
 	}
 
 	respondJSON(w, http.StatusOK, map[string]string{"status": "reset"})
