@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/subtle"
 	"log/slog"
 	"net/http"
 	"time"
@@ -12,6 +13,13 @@ import (
 // HeartbeatHandler handles the public heartbeat ping endpoint.
 type HeartbeatHandler struct {
 	store store.APIStore
+	// pingLimit is the per-token limit, applied once the token is known to
+	// exist and the secret (if any) matched, before anything is written.
+	// secretLimit bounds wrong-secret attempts per client and monitor; it is
+	// applied before the secret is compared and refunded when it matches.
+	// Nil (as in a handler built without the router) means unlimited.
+	pingLimit   *rateLimiter
+	secretLimit *rateLimiter
 }
 
 // NewHeartbeatHandler returns a new HeartbeatHandler.
@@ -36,12 +44,23 @@ func (h *HeartbeatHandler) Ping(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// If a secret is configured, validate the X-Secret header.
+	// If a secret is configured, validate the X-Secret header. The per-token
+	// limit is charged only after this check, so requests without the secret
+	// cannot use up the job's budget; guessing is bounded per client instead.
 	if monitor.HeartbeatSecret != "" {
-		if r.Header.Get("X-Secret") != monitor.HeartbeatSecret {
+		grant, ok := h.secretLimit.acquire(w, r)
+		if !ok {
+			return
+		}
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Secret")), []byte(monitor.HeartbeatSecret)) != 1 {
 			respondError(w, http.StatusUnauthorized, "invalid or missing X-Secret header")
 			return
 		}
+		grant.succeeded()
+	}
+
+	if _, ok := h.pingLimit.acquire(w, r); !ok {
+		return
 	}
 
 	monitorID, err := h.store.UpdateHeartbeatPing(r.Context(), token)

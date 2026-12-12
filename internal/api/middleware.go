@@ -7,12 +7,15 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/big"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/getpong/pong-backend-go/internal/store"
 	"time"
@@ -384,3 +387,86 @@ func LoggingMiddleware(next http.Handler) http.Handler {
 		)
 	})
 }
+
+// maxRequestBodyBytes caps every request body. JSON payloads in this API are
+// small; the status page password form applies its own tighter cap.
+const maxRequestBodyBytes int64 = 1 << 20
+
+// BodyLimitMiddleware caps request bodies at limit bytes. Requests that
+// declare a larger Content-Length are rejected up front; bodies that turn out
+// to be larger while being read make the handler's decode fail, and the
+// resulting 400 is turned into a 413 JSON error here so handlers need no
+// special casing.
+func BodyLimitMiddleware(limit int64) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Body == nil || r.Body == http.NoBody {
+				next.ServeHTTP(w, r)
+				return
+			}
+			if r.ContentLength > limit {
+				respondBodyTooLarge(w)
+				return
+			}
+			tw := &bodyLimitWriter{ResponseWriter: w}
+			r.Body = &bodyLimitReader{ReadCloser: http.MaxBytesReader(w, r.Body, limit), exceeded: &tw.exceeded}
+			next.ServeHTTP(tw, r)
+		})
+	}
+}
+
+func respondBodyTooLarge(w http.ResponseWriter) {
+	w.Header().Del("Content-Length")
+	// The rest of the body is not read; do not reuse the connection.
+	w.Header().Set("Connection", "close")
+	respondError(w, http.StatusRequestEntityTooLarge, "request body too large")
+}
+
+// bodyLimitReader records whether the body limit was hit.
+type bodyLimitReader struct {
+	io.ReadCloser
+	exceeded *atomic.Bool
+}
+
+func (b *bodyLimitReader) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	var mbe *http.MaxBytesError
+	if err != nil && errors.As(err, &mbe) {
+		b.exceeded.Store(true)
+	}
+	return n, err
+}
+
+// bodyLimitWriter replaces a handler's 400 response with a 413 once the body
+// limit has been hit.
+type bodyLimitWriter struct {
+	http.ResponseWriter
+	exceeded    atomic.Bool
+	wroteHeader bool
+	suppress    bool
+}
+
+func (b *bodyLimitWriter) WriteHeader(code int) {
+	if b.wroteHeader {
+		return
+	}
+	b.wroteHeader = true
+	if code == http.StatusBadRequest && b.exceeded.Load() {
+		b.suppress = true
+		respondBodyTooLarge(b.ResponseWriter)
+		return
+	}
+	b.ResponseWriter.WriteHeader(code)
+}
+
+func (b *bodyLimitWriter) Write(p []byte) (int, error) {
+	if !b.wroteHeader {
+		b.WriteHeader(http.StatusOK)
+	}
+	if b.suppress {
+		return len(p), nil
+	}
+	return b.ResponseWriter.Write(p)
+}
+
+func (b *bodyLimitWriter) Unwrap() http.ResponseWriter { return b.ResponseWriter }

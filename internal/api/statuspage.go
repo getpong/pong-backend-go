@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"log/slog"
@@ -25,7 +26,14 @@ type StatusPageHandler struct {
 	store   store.APIStore
 	tmpl    *template.Template
 	pwdTmpl *template.Template
+	// login rate-limits password attempts on the public page. It is applied
+	// only once the page is known to exist and to have a password. Nil (as in
+	// a handler built without the router) means unlimited.
+	login *rateLimiter
 }
+
+// maxPasswordFormBytes caps the status page password form body.
+const maxPasswordFormBytes = 8 << 10
 
 // NewStatusPageHandler creates a new StatusPageHandler and parses the templates.
 func NewStatusPageHandler(s store.APIStore) *StatusPageHandler {
@@ -339,9 +347,23 @@ func (h *StatusPageHandler) PublicView(w http.ResponseWriter, r *http.Request) {
 	// Password protection check.
 	if page.PasswordHash != "" {
 		if r.Method == http.MethodPost {
-			r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
+			// Login limits: only here, for a real protected page, and
+			// before the form is read and bcrypt runs. The owner is known
+			// only now, so it is passed in for the per-owner rule.
+			grant, ok := h.login.acquireWith(w, r, rateExtra{owner: strconv.FormatInt(page.UserID, 10)})
+			if !ok {
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, maxPasswordFormBytes)
 			if err := r.ParseForm(); err != nil {
-				respondError(w, http.StatusBadRequest, "invalid form")
+				var mbe *http.MaxBytesError
+				if errors.As(err, &mbe) {
+					// The rest of the body is not read; do not reuse the connection.
+					w.Header().Set("Connection", "close")
+					statusPageTextError(w, http.StatusRequestEntityTooLarge, "Request too large.")
+					return
+				}
+				statusPageTextError(w, http.StatusBadRequest, "Invalid form.")
 				return
 			}
 			password := r.FormValue("password")
@@ -353,7 +375,9 @@ func (h *StatusPageHandler) PublicView(w http.ResponseWriter, r *http.Request) {
 				})
 				return
 			}
-			// Correct password — set cookie and redirect.
+			// Correct password: forgive this client's earlier typos (only
+			// the per-client rule is refunded), set cookie and redirect.
+			grant.succeeded()
 			expiry := time.Now().Add(statusPageSessionTTL)
 			http.SetCookie(w, &http.Cookie{
 				Name:     sessionCookieName(page.ID),
@@ -414,4 +438,14 @@ func (h *StatusPageHandler) PublicView(w http.ResponseWriter, r *http.Request) {
 	if err := h.tmpl.Execute(w, data); err != nil {
 		slog.Error("failed to render status page template", "token", token, "error", err)
 	}
+}
+
+// statusPageTextError writes a small plain-text error for the browser-facing
+// status page, in the same style as its rate-limit responses.
+func statusPageTextError(w http.ResponseWriter, code int, msg string) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(code)
+	_, _ = w.Write([]byte(msg + "\n"))
 }

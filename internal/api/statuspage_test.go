@@ -266,3 +266,61 @@ func TestPublicView_UnprotectedPageServed(t *testing.T) {
 	h, _ := newTestStatusPageHandler(t, "")
 	assertGranted(t, getWithCookie(h, nil))
 }
+
+func TestPublicView_NoLimiterMeansUnlimited(t *testing.T) {
+	h, _ := newTestStatusPageHandler(t, "s3cret")
+	for range 50 {
+		assertDenied(t, login(t, h, "wrong", nil))
+	}
+	if rec := login(t, h, "s3cret", nil); rec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303, got %d", rec.Code)
+	}
+}
+
+func TestPublicView_LoginLimitAppliedAfterLookup(t *testing.T) {
+	h, _ := newTestStatusPageHandler(t, "s3cret")
+	clk := newFakeClock()
+	lim := NewLimiter(2, time.Hour, 10, clk.Now)
+	h.login = &rateLimiter{
+		clientIP: NewClientIPResolver("", 0),
+		rules:    []rateRule{{name: "token", limiter: lim, key: keyByToken}},
+		deny:     denyText,
+		log:      newLimitLogger(time.Minute, clk.Now),
+	}
+
+	// Unknown tokens: 404, no entry, no budget used.
+	for i := range 10 {
+		req := httptest.NewRequest(http.MethodPost, "/status/nope"+strconv.Itoa(i), strings.NewReader("password=x"))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if rec := serve(h, req); rec.Code != http.StatusNotFound {
+			t.Fatalf("status %d, want 404", rec.Code)
+		}
+	}
+	if n := lim.Len(); n != 0 {
+		t.Fatalf("Len = %d, want 0", n)
+	}
+
+	// GETs of the real page do not count either.
+	assertDenied(t, getWithCookie(h, nil))
+
+	assertDenied(t, login(t, h, "wrong", nil))
+	assertDenied(t, login(t, h, "wrong", nil))
+	rec := login(t, h, "s3cret", nil)
+	if rec.Code != http.StatusTooManyRequests || len(rec.Result().Cookies()) != 0 {
+		t.Fatalf("over-limit correct password: status %d, cookies %d", rec.Code, len(rec.Result().Cookies()))
+	}
+}
+
+func TestPublicView_OversizedFormIs413(t *testing.T) {
+	h, _ := newTestStatusPageHandler(t, "s3cret")
+	rec := login(t, h, strings.Repeat("a", 16<<10), nil)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status %d, want 413", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+		t.Fatalf("Content-Type = %q, want text/plain", ct)
+	}
+	if len(rec.Result().Cookies()) != 0 {
+		t.Fatal("cookie set")
+	}
+}

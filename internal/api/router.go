@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/getpong/pong-backend-go/internal/config"
 	"github.com/getpong/pong-backend-go/internal/store"
@@ -9,12 +10,26 @@ import (
 
 // NewRouter sets up all HTTP routes and returns the top-level handler.
 func NewRouter(s store.APIStore, cfg *config.Config) http.Handler {
+	h, _ := newRouter(s, cfg, time.Now)
+	return h
+}
+
+// newRouter is NewRouter with an injectable clock for the rate limiters. It
+// also returns the limiters so tests can inspect them.
+func newRouter(s store.APIStore, cfg *config.Config, now func() time.Time) (http.Handler, *publicLimits) {
 	mux := http.NewServeMux()
+	limits := newPublicLimits(cfg, now)
 
 	monitors := NewMonitorHandler(s, cfg)
 	alerts := NewAlertHandler(s, cfg)
 	heartbeat := NewHeartbeatHandler(s)
+	// The per-token and secret limits run inside the handler, after the
+	// monitor lookup.
+	heartbeat.pingLimit = limits.heartbeatToken
+	heartbeat.secretLimit = limits.heartbeatSecret
 	statusPages := NewStatusPageHandler(s)
+	// The login limits run inside PublicView, after the page lookup.
+	statusPages.login = limits.statusLogin
 	apiKeys := NewAPIKeyHandler(s)
 	admin := NewAdminHandler(s)
 
@@ -63,7 +78,7 @@ func NewRouter(s store.APIStore, cfg *config.Config) http.Handler {
 	mux.Handle("DELETE /api/v1/alert-contacts/{id}", authMW(http.HandlerFunc(alerts.DeleteContact)))
 	mux.Handle("POST /api/v1/alert-contacts/{id}/test", authMW(http.HandlerFunc(alerts.TestContact)))
 	mux.Handle("POST /api/v1/alert-contacts/{id}/resend", authMW(http.HandlerFunc(alerts.ResendVerification)))
-	mux.HandleFunc("GET /verify-email/{token}", alerts.VerifyContact)
+	mux.Handle("GET /verify-email/{token}", limits.verifyEmail.wrap(http.HandlerFunc(alerts.VerifyContact)))
 
 	// Status page routes (protected)
 	mux.Handle("GET /api/v1/status-pages", authMW(http.HandlerFunc(statusPages.List)))
@@ -85,20 +100,110 @@ func NewRouter(s store.APIStore, cfg *config.Config) http.Handler {
 
 	// Waitlist (public)
 	waitlist := NewWaitlistHandler(s)
-	mux.HandleFunc("POST /api/v1/waitlist", waitlist.Join)
+	mux.Handle("POST /api/v1/waitlist", limits.waitlist.wrap(http.HandlerFunc(waitlist.Join)))
 
-	// Heartbeat ping (public)
-	mux.HandleFunc("GET /api/v1/heartbeat/{token}", heartbeat.PingGet)
-	mux.HandleFunc("POST /api/v1/heartbeat/{token}", heartbeat.Ping)
+	// Heartbeat ping (public). The per-IP limit runs here, before the token
+	// lookup. The per-token and secret limits are applied by the handler once
+	// the token is known to exist, so made-up tokens create no entries there.
+	mux.Handle("GET /api/v1/heartbeat/{token}", limits.heartbeat.wrap(http.HandlerFunc(heartbeat.PingGet)))
+	mux.Handle("POST /api/v1/heartbeat/{token}", limits.heartbeat.wrap(http.HandlerFunc(heartbeat.Ping)))
 
-	// Public status page (public)
-	mux.HandleFunc("GET /status/{token}", statusPages.PublicView)
-	mux.HandleFunc("POST /status/{token}", statusPages.PublicView)
+	// Public status page (public). GET and POST (the password form) share the
+	// per-IP view limit, which also covers the cheap page lookup. The login
+	// limits are applied by PublicView itself, only for an existing
+	// password-protected page and right before the form is parsed and bcrypt
+	// runs, so unknown tokens never consume login budget or create entries.
+	statusView := http.HandlerFunc(statusPages.PublicView)
+	mux.Handle("GET /status/{token}", limits.statusView.wrap(statusView))
+	mux.Handle("POST /status/{token}", limits.statusView.wrap(statusView))
 
-	// Apply global middleware: logging -> CORS -> routes
+	// Apply global middleware: logging -> CORS -> body limit -> routes
 	var handler http.Handler = mux
+	handler = BodyLimitMiddleware(maxRequestBodyBytes)(handler)
 	handler = CORSMiddleware(handler)
 	handler = LoggingMiddleware(handler)
 
-	return handler
+	return handler, limits
+}
+
+// Rate limits for public, unauthenticated endpoints. Authenticated API routes
+// are not rate limited here.
+const (
+	// Bound on tracked keys per limiter. One entry costs about 140 bytes,
+	// so a full limiter holds under 3 MB (about 20 MB for all of them).
+	maxIPKeys    = 20000
+	maxTokenKeys = 20000
+)
+
+type publicLimits struct {
+	waitlist  *rateLimiter
+	heartbeat *rateLimiter // per IP, in the router
+	// Applied by HeartbeatHandler after the lookup.
+	heartbeatToken  *rateLimiter
+	heartbeatSecret *rateLimiter
+	statusView      *rateLimiter
+	statusLogin     *rateLimiter
+	verifyEmail     *rateLimiter
+}
+
+func newPublicLimits(cfg *config.Config, now func() time.Time) *publicLimits {
+	ip := NewClientIPResolver(cfg.TrustedProxyHeader, cfg.TrustedProxyHops)
+	logger := newLimitLogger(time.Minute, now)
+	route := func(deny denyFunc, rules ...rateRule) *rateLimiter {
+		return &rateLimiter{clientIP: ip, rules: rules, deny: deny, log: logger}
+	}
+
+	// Status page password attempts, applied by PublicView only for a real
+	// page with a password, so every key here names an existing page.
+	// Cheapest and broadest rule first.
+	login := route(denyText,
+		// Global ceiling on bcrypt work, whatever the source. Never refunded,
+		// so correct logins count against it too.
+		rateRule{name: "status_login_global", limiter: NewLimiter(50, 100*time.Millisecond, 1, now), key: keyGlobal},
+		// All protected pages of one account together get the budget of a
+		// single page, so creating many pages does not buy a larger share of
+		// the global budget: draining it takes 20 accounts. Not refunded.
+		rateRule{name: "status_login_owner", limiter: NewLimiter(30, 2*time.Second, maxTokenKeys, now), extraKey: keyByOwner},
+		// Distributed guessing against one page. Not refunded either.
+		rateRule{name: "status_login_token", limiter: NewLimiter(30, 2*time.Second, maxTokenKeys, now), key: keyByToken},
+		// Online password guessing from one client against one page. A
+		// successful login gives this token back, so a user's earlier typos
+		// cost nothing beyond the attempts themselves.
+		rateRule{name: "status_login_ip_token", limiter: NewLimiter(5, 12*time.Second, maxIPKeys, now), key: keyByIPAndToken, refundOnSuccess: true},
+	)
+
+	return &publicLimits{
+		// Each signup inserts a row: burst 5, then 2 per minute per client.
+		waitlist: route(denyJSON,
+			rateRule{name: "waitlist_ip", limiter: NewLimiter(5, 30*time.Second, maxIPKeys, now), key: keyByIP},
+		),
+		// Each ping writes a check result. Per client (router, before the
+		// lookup): loose, because many hosts behind one NAT may run jobs that
+		// all fire on the same cron minute: burst 600, 5/s sustained.
+		heartbeat: route(denyJSON,
+			rateRule{name: "heartbeat_ip", limiter: NewLimiter(600, 200*time.Millisecond, maxIPKeys, now), key: keyByIP},
+		),
+		// Per token (handler, after the lookup and the secret check): 1/s
+		// sustained with a burst of 10 (a job pings at its own interval).
+		// Only pings that would be recorded are charged, so someone who
+		// knows the token but not the secret cannot use up the job's budget.
+		heartbeatToken: route(denyJSON,
+			rateRule{name: "heartbeat_token", limiter: NewLimiter(10, time.Second, maxTokenKeys, now), key: keyByToken},
+		),
+		// Secret guessing from one client against one monitor (handler,
+		// after the lookup, before the secret is compared, only for monitors
+		// with a secret): burst 10, then 1 per minute. A correct secret gives
+		// the token back, so a job with the right secret is never limited
+		// by it.
+		heartbeatSecret: route(denyJSON,
+			rateRule{name: "heartbeat_secret_ip_token", limiter: NewLimiter(10, time.Minute, maxIPKeys, now), key: keyByIPAndToken, refundOnSuccess: true},
+		),
+		// Page views run aggregate queries: 60/min per client with a burst of 60.
+		statusView:  route(denyText, rateRule{name: "status_view_ip", limiter: NewLimiter(60, time.Second, maxIPKeys, now), key: keyByIP}),
+		statusLogin: login,
+		// Verification links are clicked once; tokens are unguessable.
+		verifyEmail: route(denyText,
+			rateRule{name: "verify_email_ip", limiter: NewLimiter(20, 3*time.Second, maxIPKeys, now), key: keyByIP},
+		),
+	}
 }
