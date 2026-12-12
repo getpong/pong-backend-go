@@ -5,10 +5,15 @@ Uptime monitoring with a real API. Monitor HTTP endpoints, TCP/UDP ports, SSL ce
 ## Quick Start
 
 ```bash
-docker run -e ADMIN_API_KEY=pong_mykey -p 8080:8080 ghcr.io/getpong/pong-backend-go
+# Generate your admin key once and keep it secret
+export ADMIN_API_KEY="pong_$(openssl rand -hex 24)"
+echo "$ADMIN_API_KEY"   # your admin credential: store it somewhere safe
+docker run -e ADMIN_API_KEY -p 127.0.0.1:8080:8080 ghcr.io/getpong/pong-backend-go
 ```
 
 That's it. Open `http://localhost:8080/healthz` to verify.
+
+See [Admin API key](#admin-api-key) for the rules the key must follow.
 
 ## Features
 
@@ -44,13 +49,13 @@ Status pages are rendered directely via template files, here's and example.
 ```bash
 # Create a monitor
 curl -X POST http://localhost:8080/api/v1/monitors \
-  -H "Authorization: Bearer pong_mykey" \
+  -H "Authorization: Bearer $ADMIN_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"name":"My API","type":"http","target":"https://api.example.com/health"}'
 
 # Check uptime
 curl http://localhost:8080/api/v1/monitors/1/uptime \
-  -H "Authorization: Bearer pong_mykey"
+  -H "Authorization: Bearer $ADMIN_API_KEY"
 
 # Heartbeat ping (public, no auth)
 curl http://localhost:8080/api/v1/heartbeat/YOUR_TOKEN
@@ -60,12 +65,62 @@ Full API documentation: [docs.getpong.dev](https://docs.getpong.dev)
 
 ## Self-Hosting
 
+### Admin API key
+
+`ADMIN_API_KEY` is the bootstrap admin key: anyone who knows it has full admin access. Generate a random one, never reuse an example from documentation:
+
+```bash
+echo "pong_$(openssl rand -hex 24)"
+```
+
+The server refuses to start if the key does not start with `pong_`, has fewer than 32 characters after the prefix, contains characters other than `A-Z a-z 0-9 - . _ ~ + / =`, is not random-looking, is a value published in documentation (such as `pong_mykey`, or `pong_<output of openssl rand -hex 24>`, a placeholder that never works), or is identical to an API key already created through `/api/v1/api-keys`.
+
+The bootstrap key is stored in the database as the key named "Admin Bootstrap Key" of the local admin user; that name is reserved and `POST /api/v1/api-keys` refuses it. At every start the server:
+
+1. deletes any stored API key, of any user, whose value is one of the published example keys, and logs a warning with the number deleted;
+2. with `ADMIN_API_KEY` set, makes it the only bootstrap key (a different value replaces the previous one); without `ADMIN_API_KEY`, revokes the bootstrap key;
+3. logs a warning listing users other than the local admin that have the admin role (see [Upgrading](#upgrading-from-earlier-versions)).
+
+- **Rotation:** set a new value and restart. The previous bootstrap key stops working. API keys created through `/api/v1/api-keys` are kept (on purpose: CI or scripts may use them); if the admin user still has any, the startup log warns with their number.
+- **Revocation:** starting without `ADMIN_API_KEY` revokes the bootstrap key. This is meant for deployments with Auth0 fully configured (`AUTH0_DOMAIN` and `AUTH0_AUDIENCE`). Without `AUTH0_DOMAIN` the server does not start without the variable, so rotate it instead; with `AUTH0_DOMAIN` but no `AUTH0_AUDIENCE` it starts without Auth0 login, and only API keys created earlier through `/api/v1/api-keys` work. To regain admin access, set `ADMIN_API_KEY` again and restart. Deleting the key with `DELETE /api/v1/api-keys/{id}` while the variable is still set does not last: the next start re-creates it.
+- **After a suspected leak:** rotating (or revoking) is not enough, because whoever had the old key may have created more keys for the admin user. Rotate first, then list every key of the admin user and delete all of them except "Admin Bootstrap Key":
+
+  ```bash
+  curl -s http://localhost:8080/api/v1/api-keys -H "Authorization: Bearer $ADMIN_API_KEY"
+  curl -X DELETE http://localhost:8080/api/v1/api-keys/ID -H "Authorization: Bearer $ADMIN_API_KEY"   # for each other id
+  ```
+
+  Recreate the keys your automation needs afterwards. Also review the admin user's monitors, alert contacts and status pages.
+
+#### Upgrading from earlier versions
+
+- A server configured with a short key or a published example key (such as `pong_mykey`) now refuses to start: generate a key as shown above. Published example keys are deleted from the database at every start, whether or not `ADMIN_API_KEY` is set, so they stop working even if you remove the variable.
+- Every API key named exactly "Admin Bootstrap Key", of any user, is deleted at every start, whether or not `ADMIN_API_KEY` is set: the name is now reserved for the bootstrap key of the local admin, which is kept only while it matches `ADMIN_API_KEY`.
+- Earlier versions attached the bootstrap key to any existing user whose email was `admin` (possibly an Auth0 user) and gave that user the admin role. That key is now removed and the bootstrap key authenticates as a separate local admin user (subject `local|admin`). Monitors, alert contacts, status pages and API keys created with the old key remain owned by that user: they do not move to the local admin, and those API keys keep working. The startup log shows this as a warning "removed bootstrap keys that earlier versions attached to a user other than the local admin" (once, on the first start after the upgrade), followed by a warning for every admin other than the local admin with its id, subject and number of API keys (`api_keys`), at every start. The role and the keys are not removed automatically, because you may have granted the role or created the keys on purpose: review that user's API keys as well as its role. To demote it, stop the server and run, on the database file (`DATABASE_PATH`):
+
+  ```sql
+  UPDATE users SET is_admin = 0 WHERE id = <id>;
+  ```
+
+  To list its API keys, or delete one (`id` from the list):
+
+  ```sql
+  SELECT id, name, prefix, created_at FROM api_keys WHERE user_id = <id>;
+  DELETE FROM api_keys WHERE id = <key id>;
+  ```
+
+- The Docker Compose file now publishes the port on `127.0.0.1` only and requires `ADMIN_API_KEY` (it no longer has a default).
+
+The examples below publish the port on `127.0.0.1` only. To make the API reachable from other machines, put a TLS reverse proxy (nginx, Caddy, Traefik) in front of it rather than publishing the port on all interfaces.
+
 ### Docker
 
 ```bash
+export ADMIN_API_KEY="pong_$(openssl rand -hex 24)"
+echo "$ADMIN_API_KEY"   # your admin credential: store it, and reuse the same value on every start
 docker run -d \
-  -e ADMIN_API_KEY=pong_mykey \
-  -p 8080:8080 \
+  -e ADMIN_API_KEY \
+  -p 127.0.0.1:8080:8080 \
   -v pong-data:/app/data \
   ghcr.io/getpong/pong-backend-go
 ```
@@ -77,16 +132,28 @@ services:
   pong:
     image: ghcr.io/getpong/pong-backend-go
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
       - pong-data:/app/data
     environment:
-      - ADMIN_API_KEY=pong_mykey
+      # Required: put ADMIN_API_KEY=pong_... in a .env file next to this file
+      - ADMIN_API_KEY=${ADMIN_API_KEY:?set ADMIN_API_KEY}
     restart: unless-stopped
 
 volumes:
   pong-data:
 ```
+
+Put the key in a `.env` file next to `docker-compose.yml`, as a single `ADMIN_API_KEY=pong_...` line. The command below adds it only if `.env` has no such line yet; to rotate, replace the existing line rather than appending another one:
+
+```bash
+grep -q '^ADMIN_API_KEY=' .env 2>/dev/null || echo "ADMIN_API_KEY=pong_$(openssl rand -hex 24)" >> .env
+chmod 600 .env
+grep '^ADMIN_API_KEY=' .env   # your admin credential
+docker compose up -d
+```
+
+An `ADMIN_API_KEY` exported in your shell takes precedence over `.env` (run `unset ADMIN_API_KEY` if you followed the Docker example in the same shell).
 
 ### Build from Source
 
@@ -94,14 +161,50 @@ volumes:
 git clone https://github.com/getpong/pong-backend-go.git
 cd pong-backend-go
 go build -o pong ./cmd/server
-ADMIN_API_KEY=pong_mykey ./pong
+export ADMIN_API_KEY="pong_$(openssl rand -hex 24)"
+echo "$ADMIN_API_KEY"   # your admin credential: store it, and reuse the same value on every start
+./pong
 ```
+
+Generate the key once: starting with a new value rotates it and the previous one stops working.
+
+### Outbound destinations (SSRF protection)
+
+Monitors and webhook/Slack alert contacts make the server connect to addresses chosen by users. The destination policy decides whether those may be private:
+
+- `ALLOW_PRIVATE_TARGETS` unset: private targets are **allowed** in pure API-key-only mode (neither `AUTH0_DOMAIN` nor `AUTH0_AUDIENCE` set: you are the only tenant and may want to monitor your LAN), and **refused** (strict) as soon as either Auth0 variable is set, even if the other is missing and Auth0 login is therefore not enabled. Set `ALLOW_PRIVATE_TARGETS=true` or `false` to override. The startup log line `outbound destination policy` shows the result and why.
+- When strict, the server refuses loopback, RFC 1918, link-local (including the cloud metadata address 169.254.169.254), CGNAT, IPv6 unique-local, multicast, documentation and other reserved ranges, plus any prefix in `BLOCKED_TARGET_CIDRS` (use it for internal services that live on public-range addresses). The check happens on every connection after DNS resolution, so redirects, hosts with several addresses and DNS rebinding are covered. Environment HTTP proxies are not used for checks.
+- `TENANT_DNS_RESOLVERS` sends every name lookup made for users (checks, alert deliveries, DNS monitors without their own resolver) to the given resolvers instead of the server's own. If the server's resolver is internal (split-horizon), users could otherwise reach or read the records of names only it resolves. For a multi-tenant deployment set it to public resolvers, for example `TENANT_DNS_RESOLVERS=1.1.1.1,8.8.8.8`; the server warns at startup when it is strict and the variable is not set. With private targets allowed, the variable makes internal names (such as single-label hosts) stop resolving, and the server warns about that too. When strict, every resolver must be a public address, otherwise the server does not start.
+- What users see: creating or editing a monitor, custom DNS resolver or webhook/Slack contact with a literal private address, `localhost` or an internal-only name (`.local`, `.internal`, single-label hosts; DNS monitors may query single-label public names such as `com`) is rejected with `400`. At check time a refused address gives the result message `destination not allowed`, and a name that does not exist or resolves only to refused addresses gives `host not found or not allowed` (one message for both, so users cannot probe which internal names exist). DNS monitors report `no public answer (...)` instead of echoing private records. The alert contact test button answers `502` with the same messages.
+- HTTP checks follow up to 10 redirects; Basic Auth and the custom auth header are only sent while the redirect stays on the target's exact host, scheme and port (or the http to https upgrade of it), and are dropped for the rest of the chain otherwise.
+
+Switching an existing installation to strict does not change stored data: monitors and contacts that already point at private addresses stay, but their checks report `destination not allowed` (the monitor goes down and alerts fire) and alerts to such webhook/Slack contacts fail. They can still be renamed; changing their target requires an allowed one. Point them at public addresses, delete them, or set `ALLOW_PRIVATE_TARGETS=true` if every user is trusted.
+
+### Behind a reverse proxy: client address and rate limits
+
+Public endpoints are rate limited per client address:
+
+- `POST /api/v1/waitlist`
+- `GET`/`POST /api/v1/heartbeat/{token}` (per client, then per monitor, plus a limit on wrong `X-Secret` guesses)
+- `GET`/`POST /status/{token}` (page views, and password attempts per client, per page, per account and overall)
+- `GET /verify-email/{token}`
+
+Over the limit the server answers `429 Too Many Requests` with a `Retry-After` header (seconds). Every request body is capped at 1 MiB (`413` above that).
+
+By default the client address is the address of the TCP connection, because any client can forge forwarding headers. Behind a reverse proxy that address is the proxy's, so **every client shares one bucket** and a single busy client can get everyone limited. Tell the server how to find the real client, using exactly one of:
+
+- **Cloudflare:** `TRUSTED_PROXY_HEADER=CF-Connecting-IP`.
+- **nginx:** `proxy_set_header X-Real-IP $remote_addr;` and `TRUSTED_PROXY_HEADER=X-Real-IP`, or `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` and `TRUSTED_PROXY_HOPS=1` (one more per additional proxy that appends to `X-Forwarded-For`, e.g. 2 for Cloudflare in front of nginx).
+
+The header must be one your proxy always overwrites, and the server must only be reachable through that proxy: otherwise clients can set the header themselves and pick their own bucket. If both are set, the header wins; a missing or malformed value falls back to the connection address. IPv6 clients are grouped by /64.
+
+The HTTP server also closes connections that do not send their request headers within 10 seconds or their whole request within 30 seconds, gives each response 60 seconds, and accepts at most 64 KiB of request headers.
 
 ## Configuration
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `ADMIN_API_KEY` | — | Bootstrap admin API key (enables API-key-only mode) |
+| `ADMIN_API_KEY` | — | Bootstrap admin API key (enables API-key-only mode); `pong_` + at least 32 random characters, see [Admin API key](#admin-api-key) |
 | `AUTH0_DOMAIN` | — | Auth0 tenant domain (for hosted service) |
 | `AUTH0_AUDIENCE` | — | Auth0 API identifier |
 | `BASE_URL` | `http://localhost:8080` | Public URL for email verification links |
@@ -119,6 +222,11 @@ ADMIN_API_KEY=pong_mykey ./pong
 | `ENFORCE_PLAN_LIMITS` | `false` | Enable plan-based resource limits |
 | `REQUIRE_EMAIL_VERIFICATION` | `false` | Require email contacts to verify before receiving alerts |
 | `ENCRYPTION_KEY` | — | 64-char hex key for encrypting monitor credentials (required for HTTP auth) |
+| `ALLOW_PRIVATE_TARGETS` | `true` without Auth0, `false` if `AUTH0_DOMAIN` or `AUTH0_AUDIENCE` is set | Let monitors and webhook/Slack contacts reach private and other non-public addresses, see [Outbound destinations](#outbound-destinations-ssrf-protection) |
+| `BLOCKED_TARGET_CIDRS` | — | Comma-separated CIDRs or IPs refused in addition to the built-in list (only when private targets are refused); invalid values stop startup |
+| `TENANT_DNS_RESOLVERS` | — (system resolver) | Comma-separated resolver IPs (`ip` or `ip:port`, port 53 by default) for every lookup made for users; recommended `1.1.1.1,8.8.8.8` for multi-tenant servers; must be public when private targets are refused; invalid values stop startup |
+| `TRUSTED_PROXY_HEADER` | — | Single-value header set by your reverse proxy with the client address (e.g. `CF-Connecting-IP`, `X-Real-IP`), used for rate limits, see [Behind a reverse proxy](#behind-a-reverse-proxy-client-address-and-rate-limits) |
+| `TRUSTED_PROXY_HOPS` | `0` | Number of trusted proxies appending to `X-Forwarded-For`; `0` ignores the header. `TRUSTED_PROXY_HEADER` wins if both are set |
 
 Either `ADMIN_API_KEY` or `AUTH0_DOMAIN` must be set.
 

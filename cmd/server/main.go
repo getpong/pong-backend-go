@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -15,6 +16,38 @@ import (
 	"github.com/getpong/pong-backend-go/internal/config"
 	"github.com/getpong/pong-backend-go/internal/model"
 	"github.com/getpong/pong-backend-go/internal/store"
+)
+
+// HTTP server limits. They stop slow or idle clients from holding
+// connections (and goroutines) open indefinitely, whether the server is
+// exposed directly or sits behind a reverse proxy.
+const (
+	// serverReadHeaderTimeout bounds reading the request line and headers.
+	// A client that connects and sends nothing (or trickles headers) is
+	// disconnected after this.
+	serverReadHeaderTimeout = 10 * time.Second
+	// serverReadTimeout bounds reading the whole request, headers and body.
+	// Bodies are capped at 1 MiB (api.BodyLimitMiddleware); 30s still allows
+	// that on a ~35 KB/s link, and real payloads are a few KB.
+	serverReadTimeout = 30 * time.Second
+	// serverWriteTimeout runs from the end of the request headers to the end
+	// of the response, so it must exceed the slowest handler. That is the
+	// alert contact "test" button, which delivers synchronously: up to 15s
+	// for email (alerter smtpSendTimeout) or 10s for webhook/Slack
+	// (httpSendTimeout), possibly after a 10s Auth0 JWKS refresh in the auth
+	// middleware and SQLite busy waits (5s each). Verification emails are
+	// sent in the background, "check now" only queues, and nothing streams
+	// or long-polls. A handler that overruns keeps running, but its response
+	// cannot be written: the client sees the connection closed without a
+	// response (a proxy in front reports a 502).
+	serverWriteTimeout = 60 * time.Second
+	// serverIdleTimeout closes keep-alive connections idle this long. It is
+	// above nginx's default upstream keepalive (60s), so the proxy normally
+	// closes first.
+	serverIdleTimeout = 120 * time.Second
+	// serverMaxHeaderBytes caps request headers (the default is 1 MiB).
+	// Auth0 bearer tokens and status page cookies need a few KB.
+	serverMaxHeaderBytes = 64 << 10
 )
 
 func main() {
@@ -44,15 +77,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Bootstrap admin API key if configured (API-key-only mode).
-	if cfg.AdminAPIKey != "" {
-		if err := db.BootstrapAdminKey(context.Background(), cfg.AdminAPIKey); err != nil {
-			slog.Error("failed to bootstrap admin key", "error", err)
-			os.Exit(1)
-		}
-		if !cfg.Auth0Enabled() {
-			slog.Info("running in API-key-only mode (no Auth0)")
-		}
+	if err := applyAdminKeyHousekeeping(context.Background(), db, cfg); err != nil {
+		slog.Error("admin API key housekeeping failed", "error", err)
+		os.Exit(1)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -111,8 +138,13 @@ func main() {
 
 	router := api.NewRouter(db, cfg)
 	srv := &http.Server{
-		Addr:    ":" + cfg.Port,
-		Handler: router,
+		Addr:              ":" + cfg.Port,
+		Handler:           router,
+		ReadHeaderTimeout: serverReadHeaderTimeout,
+		ReadTimeout:       serverReadTimeout,
+		WriteTimeout:      serverWriteTimeout,
+		IdleTimeout:       serverIdleTimeout,
+		MaxHeaderBytes:    serverMaxHeaderBytes,
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -142,4 +174,73 @@ func main() {
 	<-pruner.Done()
 
 	slog.Info("shutdown complete")
+}
+
+// applyAdminKeyHousekeeping runs at every start, after the migrations:
+// it purges published example keys, applies or revokes the ADMIN_API_KEY
+// bootstrap key, and warns about leftovers an operator should review. It
+// never logs a key or any part of one.
+func applyAdminKeyHousekeeping(ctx context.Context, db *store.SQLiteStore, cfg *config.Config) error {
+	purged, err := db.PurgePublishedAPIKeys(ctx)
+	if err != nil {
+		return err
+	}
+	if purged > 0 {
+		slog.Warn("deleted API keys whose value is a published example key (such as pong_mykey); they no longer work",
+			"deleted", purged)
+	}
+
+	var out store.BootstrapOutcome
+	if cfg.AdminAPIKey != "" {
+		if out, err = db.ApplyBootstrapAdminKey(ctx, cfg.AdminAPIKey); err != nil {
+			return err
+		}
+		if n := out.Revoked - out.LegacyRevoked; n > 0 {
+			slog.Warn("ADMIN_API_KEY changed: the previous bootstrap key was revoked and no longer works",
+				"revoked", n)
+		}
+		if !cfg.Auth0Enabled() {
+			slog.Info("running in API-key-only mode (no Auth0)")
+		}
+	} else {
+		if out, err = db.RevokeBootstrapAdminKey(ctx); err != nil {
+			return err
+		}
+		if n := out.Revoked - out.LegacyRevoked; n > 0 {
+			slog.Warn("ADMIN_API_KEY is not set: revoked the bootstrap admin key", "revoked", n)
+		}
+	}
+	if out.LegacyRevoked > 0 {
+		slog.Warn("removed bootstrap keys that earlier versions attached to a user other than the local admin; "+
+			"the bootstrap key now belongs to the local admin only (their admin role and other API keys are kept, see the admin list below)",
+			"removed", out.LegacyRevoked)
+	}
+
+	// Only a rotation or revocation of the local admin's own bootstrap key
+	// (not the removal of legacy rows of other users) calls for this check.
+	if out.Revoked-out.LegacyRevoked > 0 {
+		n, err := db.CountAdminNonBootstrapKeys(ctx)
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			slog.Warn("the admin user still has API keys created through the API; they were not revoked with the bootstrap key. "+
+				"If the old key may have leaked, list them with GET /api/v1/api-keys and delete any you do not recognise",
+				"keys", n)
+		}
+	}
+
+	admins, err := db.ListOtherAdmins(ctx)
+	if err != nil {
+		return err
+	}
+	for _, a := range admins {
+		slog.Warn("a user other than the local admin has the admin role; if that is not intended, "+
+			"stop the server and demote it with the given SQL on the database file. "+
+			"Also review its API keys (api_keys): if an earlier version attached the bootstrap key to this user, "+
+			"keys created with that key belong to it and still work; delete any you do not recognise",
+			"user_id", a.ID, "subject", a.Subject, "api_keys", a.APIKeys,
+			"sql", fmt.Sprintf("UPDATE users SET is_admin = 0 WHERE id = %d;", a.ID))
+	}
+	return nil
 }

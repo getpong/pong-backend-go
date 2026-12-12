@@ -34,14 +34,17 @@ Uptime/health monitoring REST API built in Go.
 
 ## API Routes
 
-- `/api/v1/monitors/` — monitor CRUD, pause/resume, check now, reset history
-- `/api/v1/alert-contacts/` — alert contact CRUD, email verification, test button
-- `/api/v1/api-keys/` — API key management (`pong_` prefixed keys)
-- `/api/v1/status-pages/` — status page CRUD (token-based public URLs, optional password)
-- `/api/v1/uptime-timeline/` — daily uptime timeline data
-- `/api/v1/waitlist/` — waitlist signup endpoint
-- `/api/v1/admin/` — admin-only: stats, users, plan management, waitlist management
-- `/heartbeat/{token}` — heartbeat ping endpoint
+Routes are defined in `internal/api/router.go`.
+
+- `/healthz` — health check (public)
+- `/api/v1/me` — current user
+- `/api/v1/monitors` — monitor CRUD, pause/resume, check now, reset history, results, uptime, daily uptime timeline (`/{id}/uptime/daily`)
+- `/api/v1/alert-contacts` — alert contact CRUD, resend verification, test button
+- `/api/v1/api-keys` — API key management (`pong_` prefixed keys; name "Admin Bootstrap Key" is reserved)
+- `/api/v1/status-pages` — status page CRUD
+- `/api/v1/admin/` — admin-only: stats, users, plan management, waitlist
+- Public, rate limited per client (429 + Retry-After): `POST /api/v1/waitlist`, `GET|POST /api/v1/heartbeat/{token}`, `GET|POST /status/{token}` (public status page, password form), `GET /verify-email/{token}`
+- Every request body is capped at 1 MiB (413)
 
 ## Commands
 
@@ -70,6 +73,7 @@ Uptime/health monitoring REST API built in Go.
 - Data pruning: check results and alert logs are pruned based on `RETENTION_DAYS`
 - Plan limits enforced when `ENFORCE_PLAN_LIMITS=true` (monitor count, min interval, contact count)
 - Auth0 is optional: set `ADMIN_API_KEY` for API-key-only mode (self-hosted)
+- HTTP server limits are constants in `cmd/server/main.go` (read header 10s, read 30s, write 60s, idle 120s, 64 KiB headers); the write timeout must stay above the slowest handler (contact test button, up to ~15s SMTP)
 - SSRF protection (`internal/netguard`): tenant-chosen destinations (HTTP/keyword/SSL/port/DNS checks, custom DNS resolver, webhook and Slack contacts, including the "test contact" button) are checked at connection time by a `net.Dialer` Control hook, after DNS resolution, so redirects, multi-address hosts and DNS rebinding are covered. When private targets are not allowed (strict) it refuses loopback, RFC 1918, link-local (incl. 169.254.169.254), the Azure platform address 168.63.129.16, CGNAT, ULA, multicast, reserved/documentation ranges and IPv6 forms embedding them (list in the package doc), plus the operator's `BLOCKED_TARGET_CIDRS`. Every component builds its guard with `cfg.Guard()` (policy from `cfg.AllowPrivateTargets()`, logged once at startup with its reason). When strict, the checker uses no HTTP proxy (alerts never use one); request-time validation also rejects literal non-public IPs, `localhost` and internal-only names (single label, `.local`, `.internal`, ...; DNS monitors accept single-label public names such as `com`). A refused literal address reports the fixed message "destination not allowed" with no latency or status code. SMTP is operator-configured and not guarded
 - Tenant name resolution when strict: host names are resolved fully qualified (trailing dot), so the server's resolv.conf search domains are never appended (Go's resolver applies them to unrooted names even with a custom Dial). A name that does not exist, fails to resolve (except timeouts) or resolves only to refused addresses gives the same fixed message "host not found or not allowed" (zero latency) for HTTP/keyword, SSL and port checks, redirects and the test-contact response, so existence of internal names is not revealed. `TENANT_DNS_RESOLVERS` pins every tenant-driven lookup (guarded dialer of checks and alerts, default resolver of DNS monitors) to the given resolvers, dialled through the guard and tried in order; a resolver is tried last for 30s after a dial, read or write error other than a timeout while the caller's context is alive (e.g. "connection refused"), or a read timeout when nothing was read from that resolver since the connection was opened and either the query had Go's full per-attempt time (resolv.conf `timeout`, default 5s) and was not canceled, or (deadline cut short or canceled by the tenant check) the resolver's previous timeout came after its last successful read and before this connection was opened. So a dead resolver is demoted after two consecutive timed-out lookups even with 1s monitors, a single slow answer does not demote an idle resolver, and a resolver that keeps answering other queries is never demoted by a tenant monitoring a black-holed name. A successful read clears the mark. Residual without it, when the server's resolver is internal (split-horizon): names only it resolves to public addresses are reachable, and DNS monitors see the records of such names (TXT, CNAME/MX/NS targets outside the internal suffixes); a startup warning says so. When private targets are allowed, names are not rooted, so with `TENANT_DNS_RESOLVERS` set the search domains and ndots still apply and internal names (e.g. single-label hosts) go to the pinned resolvers and stop resolving; a startup warning says so. `/etc/hosts` is still consulted by Go's resolver
 - HTTP checks follow up to 10 redirects. Authorization (Basic Auth) and the custom auth header are kept only while every hop stays on the target's exact host name with the same scheme and port, or is the http:80 -> https:443 upgrade of it; any other hop (other host or subdomain, other port, https -> http downgrade) drops them for the rest of the chain, even if it later returns to the target (A -> B -> A)
@@ -85,7 +89,7 @@ Uptime/health monitoring REST API built in Go.
 
 - `AUTH0_DOMAIN` — Auth0 tenant (required unless ADMIN_API_KEY is set)
 - `AUTH0_AUDIENCE` — Auth0 API identifier
-- `ADMIN_API_KEY` — bootstrap admin API key (enables API-key-only mode)
+- `ADMIN_API_KEY` — bootstrap admin API key (enables API-key-only mode); `pong_` + >= 32 random chars, published examples refused. At every start `main.go` purges published example keys, applies (rotates) or, when unset, revokes the bootstrap key, and warns about remaining admin API keys and other admin users
 - `BASE_URL` (default: `http://localhost:8080`) — public URL for email verification links
 - `DATABASE_PATH` (default: `data/ghm.db`)
 - `PORT` (default: `8080`)
@@ -100,3 +104,5 @@ Uptime/health monitoring REST API built in Go.
 - `ENCRYPTION_KEY` — 64-char hex key for AES-256-GCM encryption of monitor credentials (required for HTTP auth)
 - `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` — for email alerts
 - `SMTP_FROM_NOREPLY` — noreply sender address for verification emails
+- `TRUSTED_PROXY_HEADER` (default: unset) — single-value header with the client address set by the reverse proxy (e.g. `CF-Connecting-IP`, `X-Real-IP`); used for rate-limit buckets; wins over hops
+- `TRUSTED_PROXY_HOPS` (default: `0` = use the connection address) — number of trusted proxies appending to `X-Forwarded-For`; behind a proxy with neither set, all clients share one bucket

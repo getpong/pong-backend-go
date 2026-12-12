@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/getpong/pong-backend-go/internal/model"
 	"github.com/getpong/pong-backend-go/internal/store"
@@ -50,6 +51,13 @@ func (h *APIKeyHandler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Name == "" {
 		respondError(w, http.StatusBadRequest, "name is required")
+		return
+	}
+	// The bootstrap key (ADMIN_API_KEY) is identified by this name and is
+	// replaced or deleted at every start, so a key created with it would
+	// silently disappear.
+	if strings.EqualFold(strings.TrimSpace(body.Name), store.BootstrapKeyName) {
+		respondError(w, http.StatusBadRequest, fmt.Sprintf("name %q is reserved for the ADMIN_API_KEY bootstrap key; choose another name", store.BootstrapKeyName))
 		return
 	}
 

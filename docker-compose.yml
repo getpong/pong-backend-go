@@ -2,7 +2,10 @@ services:
   app:
     build: .
     ports:
-      - "8080:8080"
+      # Published on loopback only. To expose the API, put a TLS reverse proxy
+      # (nginx, Caddy, Traefik) in front of it, or deliberately change this to
+      # "8080:8080" to listen on all interfaces.
+      - "127.0.0.1:8080:8080"
     volumes:
       - app-data:/app/data
     environment:
@@ -10,7 +13,14 @@ services:
       - DATABASE_PATH=data/ghm.db
       - WORKER_COUNT=20
       - CHECK_TICK_SECONDS=1
-      - ADMIN_API_KEY=pong_mykey
+      # Required, no default. Generate a key once and keep it secret, as a single
+      # ADMIN_API_KEY=pong_... line in .env next to this file (replace that line
+      # to rotate; do not append a second one):
+      #   grep -q '^ADMIN_API_KEY=' .env 2>/dev/null || echo "ADMIN_API_KEY=pong_$(openssl rand -hex 24)" >> .env
+      # It must start with pong_ followed by at least 32 random characters. A
+      # value exported in the shell overrides .env. Removing it does not work
+      # without Auth0; see "Admin API key" in README.md.
+      - ADMIN_API_KEY=${ADMIN_API_KEY:?set ADMIN_API_KEY to pong_ followed by the output of openssl rand -hex 24}
     restart: unless-stopped
 
 volumes:
