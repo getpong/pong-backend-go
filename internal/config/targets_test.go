@@ -11,7 +11,7 @@ func setEnv(t *testing.T, kv map[string]string) {
 	t.Helper()
 	for _, k := range []string{"AUTH0_DOMAIN", "AUTH0_AUDIENCE", "ADMIN_API_KEY", "ALLOW_PRIVATE_TARGETS",
 		"TENANT_DNS_RESOLVERS", "BLOCKED_TARGET_CIDRS", "ENCRYPTION_KEY", "WORKER_COUNT", "CHECK_TICK_SECONDS",
-		"RETENTION_DAYS", "TRUSTED_PROXY_HOPS"} {
+		"RETENTION_DAYS", "TRUSTED_PROXY_HOPS", "SQLITE_SYNCHRONOUS"} {
 		t.Setenv(k, "")
 	}
 	for k, v := range kv {
@@ -143,6 +143,61 @@ func TestBlockedTargetCIDRs(t *testing.T) {
 		setEnv(t, map[string]string{"ADMIN_API_KEY": "pong_x", "BLOCKED_TARGET_CIDRS": bad})
 		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "invalid BLOCKED_TARGET_CIDRS") {
 			t.Errorf("BLOCKED_TARGET_CIDRS=%q: err = %v", bad, err)
+		}
+	}
+}
+
+func TestSQLiteSynchronous(t *testing.T) {
+	for _, tt := range []struct {
+		env, want string
+		wantErr   bool
+	}{
+		{"", "", false}, // store default (NORMAL)
+		{"normal", "NORMAL", false},
+		{" FULL ", "FULL", false},
+		{"OFF", "", true},
+		{"1", "", true},
+	} {
+		setEnv(t, map[string]string{"ADMIN_API_KEY": "pong_x", "SQLITE_SYNCHRONOUS": tt.env})
+		cfg, err := Load()
+		if tt.wantErr {
+			if err == nil || !strings.Contains(err.Error(), "SQLITE_SYNCHRONOUS") {
+				t.Errorf("%q: err = %v, want an SQLITE_SYNCHRONOUS error", tt.env, err)
+			}
+			continue
+		}
+		if err != nil || cfg.SQLiteSynchronous != tt.want {
+			t.Errorf("%q: got %q, %v; want %q", tt.env, cfg.SQLiteSynchronous, err, tt.want)
+		}
+	}
+}
+
+// RETENTION_DAYS below 1 means pruning is disabled (RetentionDays 0), never
+// a cutoff at or after now.
+func TestRetentionDays(t *testing.T) {
+	for _, tt := range []struct {
+		env     string
+		want    int
+		wantErr bool
+	}{
+		{"", 90, false},
+		{"30", 30, false},
+		{"0", 0, false},
+		{"-1", 0, false},
+		{"x", 0, true},
+	} {
+		setEnv(t, map[string]string{"ADMIN_API_KEY": "pong_x", "RETENTION_DAYS": tt.env})
+		cfg, err := Load()
+		if tt.wantErr {
+			if err == nil {
+				t.Errorf("%q: no error", tt.env)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%q: %v", tt.env, err)
+		} else if cfg.RetentionDays != tt.want {
+			t.Errorf("%q: got %d, want %d", tt.env, cfg.RetentionDays, tt.want)
 		}
 	}
 }

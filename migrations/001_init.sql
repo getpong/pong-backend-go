@@ -60,7 +60,6 @@ CREATE TABLE IF NOT EXISTS check_results (
     FOREIGN KEY (monitor_id) REFERENCES monitors(id) ON DELETE CASCADE
 );
 
-CREATE INDEX IF NOT EXISTS idx_check_results_monitor_id ON check_results(monitor_id);
 CREATE INDEX IF NOT EXISTS idx_check_results_checked_at ON check_results(monitor_id, checked_at);
 
 -- Alert contacts

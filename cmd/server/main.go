@@ -58,12 +58,21 @@ func main() {
 		os.Exit(1)
 	}
 
-	db, err := store.NewSQLite(cfg.DatabasePath, cfg.EncryptionKey)
+	// Check workers hold a pooled connection while they wait for the write
+	// lock: keep at least 16 more for the API, scheduler and pruner.
+	maxConns := max(store.DefaultMaxOpenConns, cfg.WorkerCount+16)
+	db, err := store.NewSQLiteWithOptions(cfg.DatabasePath, cfg.EncryptionKey, store.Options{
+		Synchronous:  cfg.SQLiteSynchronous,
+		MaxOpenConns: maxConns,
+	})
 	if err != nil {
 		slog.Error("failed to open database", "error", err)
 		os.Exit(1)
 	}
 	defer db.Close()
+	syncMode, _ := store.NormalizeSynchronous(cfg.SQLiteSynchronous)
+	slog.Info("database opened", "path", cfg.DatabasePath, "synchronous", syncMode,
+		"max_connections", maxConns)
 
 	migrationsDir := "migrations"
 	if _, err := os.Stat("/app/migrations"); err == nil {
@@ -152,6 +161,15 @@ func main() {
 	pruner := checker.NewPruner(db, cfg.RetentionDays, 24*time.Hour)
 	go pruner.Start(ctx)
 
+	// With synchronous=NORMAL commits become durable at WAL checkpoints:
+	// checkpoint periodically so that a quiet server does not leave hours of
+	// commits unsynced (no-op when there is nothing new).
+	checkpointsDone := make(chan struct{})
+	go func() {
+		defer close(checkpointsDone)
+		db.RunCheckpoints(ctx, store.CheckpointInterval)
+	}()
+
 	router := api.NewRouter(db, cfg)
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
@@ -185,12 +203,32 @@ func main() {
 	}
 
 	cancel()
-	<-sched.Done()
-	<-alt.Done()
-	<-pruner.Done()
+	// Background components stop at their next ctx check; the slowest is the
+	// pruner finishing its current window (at most busy_timeout plus one
+	// window). Bound the wait so shutdown cannot hang; exiting with work in
+	// flight is safe for SQLite (committed data is kept, the rest rolls back).
+	stopped := make(chan struct{})
+	go func() {
+		<-sched.Done()
+		<-alt.Done()
+		<-pruner.Done()
+		<-checkpointsDone
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(componentStopTimeout):
+		slog.Error("background components did not stop in time, exiting without closing the database",
+			"timeout", componentStopTimeout)
+		os.Exit(1)
+	}
 
 	slog.Info("shutdown complete")
 }
+
+// componentStopTimeout bounds the wait for the scheduler, alerter, pruner
+// and checkpointer after the HTTP server has shut down.
+const componentStopTimeout = 10 * time.Second
 
 // applyAdminKeyHousekeeping runs at every start, after the migrations:
 // it purges published example keys, applies or revokes the ADMIN_API_KEY

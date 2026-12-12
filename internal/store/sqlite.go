@@ -9,6 +9,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -34,21 +36,94 @@ const monitorColumns = `id, user_id, name, type, target, interval_secs, timeout_
 type SQLiteStore struct {
 	db            *sql.DB
 	encryptionKey string
+
+	// Pruning batch size and minimum pause (see pruneOlderThan); zero
+	// values mean the defaults. pruneAfterBatch, when set (tests), is called
+	// after each committed batch with the number of rows it deleted.
+	pruneWindow     int
+	pruneMinPause   time.Duration
+	pruneAfterBatch func(deleted int64)
 }
 
+// Options are the SQLite settings an operator can choose (see NewSQLiteWithOptions).
+type Options struct {
+	// Synchronous is SQLite's synchronous setting, "NORMAL" or "FULL"
+	// (case-insensitive); empty means DefaultSynchronous. In WAL mode
+	// NORMAL does not fsync on each commit: a commit can be lost on power
+	// loss or OS crash (never on a crash of this process alone), the
+	// database stays consistent. FULL fsyncs the WAL on every commit.
+	Synchronous string
+	// MaxOpenConns bounds the connection pool; 0 means DefaultMaxOpenConns.
+	// Every connection has its own page cache, and in-flight queries each
+	// hold one: unbounded, a burst of slow API reads opened hundreds. Writers
+	// (check workers) hold a connection while they wait for the write lock,
+	// so the bound must leave room for the API above the number of workers.
+	MaxOpenConns int
+}
+
+// DefaultSynchronous is the synchronous setting used when Options leaves it empty.
+const DefaultSynchronous = "NORMAL"
+
+// DefaultMaxOpenConns is the pool size used when Options leaves it 0.
+const DefaultMaxOpenConns = 32
+
+// NormalizeSynchronous returns the canonical form of a synchronous setting
+// ("" means DefaultSynchronous) or an error if it is not NORMAL or FULL.
+func NormalizeSynchronous(v string) (string, error) {
+	switch strings.ToUpper(strings.TrimSpace(v)) {
+	case "":
+		return DefaultSynchronous, nil
+	case "NORMAL":
+		return "NORMAL", nil
+	case "FULL":
+		return "FULL", nil
+	}
+	return "", fmt.Errorf("synchronous must be NORMAL or FULL, got %q", v)
+}
+
+// NewSQLite opens the database with the default Options.
 func NewSQLite(dbPath string, encryptionKey string) (*SQLiteStore, error) {
+	return NewSQLiteWithOptions(dbPath, encryptionKey, Options{})
+}
+
+// NewSQLiteWithOptions opens (creating if needed) the database at dbPath.
+//
+// The pragmas are in the DSN: the driver runs them on every new connection
+// of the pool, busy_timeout first. journal_mode is persistent in the file;
+// busy_timeout, foreign_keys and synchronous are per connection.
+//
+// With the pool bounded, code must never hold one connection (an open rows
+// cursor, a transaction or a Conn) while waiting for another from s.db:
+// enough concurrent callers would each hold one and wait forever.
+func NewSQLiteWithOptions(dbPath string, encryptionKey string, opts Options) (*SQLiteStore, error) {
+	syncMode, err := NormalizeSynchronous(opts.Synchronous)
+	if err != nil {
+		return nil, err
+	}
+
 	dir := filepath.Dir(dbPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create data directory: %w", err)
 	}
 
-	dsn := dbPath + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
+	dsn := dbPath + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)" +
+		"&_pragma=synchronous(" + syncMode + ")"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
+	maxConns := opts.MaxOpenConns
+	if maxConns <= 0 {
+		maxConns = DefaultMaxOpenConns
+	}
+	// The idle limit stays at database/sql's default (2): keeping more
+	// connections spreads writes over more of them, and in WAL mode a
+	// connection drops its page cache whenever another one has written,
+	// which doubled the median check-result write time on a large database.
+	db.SetMaxOpenConns(maxConns)
 
 	if err := db.Ping(); err != nil {
+		db.Close()
 		return nil, fmt.Errorf("ping database: %w", err)
 	}
 
@@ -57,6 +132,44 @@ func NewSQLite(dbPath string, encryptionKey string) (*SQLiteStore, error) {
 
 func (s *SQLiteStore) Close() error {
 	return s.db.Close()
+}
+
+// CheckpointInterval is how often RunCheckpoints checkpoints the WAL.
+const CheckpointInterval = time.Minute
+
+// Checkpoint runs a PASSIVE WAL checkpoint and returns the WAL size in
+// frames and how many of them are now in the database file.
+//
+// With synchronous=NORMAL a commit is not fsynced: it becomes durable when a
+// checkpoint fsyncs the WAL (SQLite syncs the whole WAL file before copying
+// frames into the database, then syncs the database file). SQLite's own
+// automatic checkpoint only runs after 1000 pages of WAL, which a quiet
+// server may take hours to write. PASSIVE never waits: it does not take the
+// write lock, so writers carry on, and it copies only the frames no reader
+// still needs (a reader that started before a commit defers that commit to
+// a later checkpoint; nothing is copied, or synced, if no frame can be).
+func (s *SQLiteStore) Checkpoint(ctx context.Context) (walFrames, checkpointed int, err error) {
+	var busy int
+	err = s.db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)").Scan(&busy, &walFrames, &checkpointed)
+	return walFrames, checkpointed, err
+}
+
+// RunCheckpoints calls Checkpoint every interval until ctx is done, so that
+// with synchronous=NORMAL a commit is durable within about one interval
+// (see Checkpoint). Errors are logged and retried at the next interval.
+func (s *SQLiteStore) RunCheckpoints(ctx context.Context, interval time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if _, _, err := s.Checkpoint(ctx); err != nil && ctx.Err() == nil {
+			slog.Warn("periodic WAL checkpoint failed", "error", err)
+		}
+	}
 }
 
 // DB returns the underlying *sql.DB for direct queries (e.g. benchmarks).
@@ -938,14 +1051,23 @@ func (s *SQLiteStore) ListMonitors(ctx context.Context, userID int64) ([]model.M
 		if err != nil {
 			return nil, err
 		}
-		ids, err := s.getAlertContactIDs(ctx, m.ID)
+		monitors = append(monitors, *m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Close the cursor before the next queries: a query inside the loop
+	// would hold two pooled connections at once and, with the pool bounded,
+	// enough concurrent calls would wait for each other forever.
+	rows.Close()
+	for i := range monitors {
+		ids, err := s.getAlertContactIDs(ctx, monitors[i].ID)
 		if err != nil {
 			return nil, err
 		}
-		m.AlertContactIDs = ids
-		monitors = append(monitors, *m)
+		monitors[i].AlertContactIDs = ids
 	}
-	return monitors, rows.Err()
+	return monitors, nil
 }
 
 func (s *SQLiteStore) UpdateMonitor(ctx context.Context, m *model.Monitor) error {
@@ -1534,15 +1656,20 @@ func (s *SQLiteStore) ListStatusPages(ctx context.Context, userID int64) ([]mode
 		sp.HasPassword = passwordHash != ""
 		sp.CreatedAt, _ = time.Parse(timeFormat, createdAt)
 		sp.UpdatedAt, _ = time.Parse(timeFormat, updatedAt)
-
-		monitorIDs, err := s.getStatusPageMonitorIDs(ctx, sp.ID)
+		pages = append(pages, sp)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close() // before the next queries, see ListMonitors
+	for i := range pages {
+		monitorIDs, err := s.getStatusPageMonitorIDs(ctx, pages[i].ID)
 		if err != nil {
 			return nil, err
 		}
-		sp.MonitorIDs = monitorIDs
-		pages = append(pages, sp)
+		pages[i].MonitorIDs = monitorIDs
 	}
-	return pages, rows.Err()
+	return pages, nil
 }
 
 func (s *SQLiteStore) UpdateStatusPage(ctx context.Context, sp *model.StatusPage) error {
@@ -2005,34 +2132,224 @@ func (s *SQLiteStore) GetAlertContactsForMonitor(ctx context.Context, monitorID 
 // Alert Log
 // ---------------------------------------------------------------------------
 
-// PruneCheckResults deletes check results older than the given number of days.
-// Returns the number of deleted rows.
+// PruneCheckResults deletes check results older than the given number of
+// days, in short batches (see pruneOlderThan). Returns the number of deleted
+// rows, also when it stops early on an error or a canceled ctx. retentionDays
+// below 1 is refused with an error (0 would delete everything; the config
+// treats it as "pruning disabled" and does not call this).
 func (s *SQLiteStore) PruneCheckResults(ctx context.Context, retentionDays int) (int64, error) {
-	res, err := s.db.ExecContext(ctx,
-		`DELETE FROM check_results
-		WHERE checked_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ? || ' days')`,
-		fmt.Sprintf("-%d", retentionDays),
-	)
-	if err != nil {
-		return 0, fmt.Errorf("prune check results: %w", err)
+	if retentionDays < 1 {
+		return 0, fmt.Errorf("prune check results: retention of %d days refused (must be at least 1)", retentionDays)
 	}
-	n, _ := res.RowsAffected()
+	n, err := s.pruneOlderThan(ctx, "check_results", "checked_at", retentionCutoff(retentionDays))
+	if err != nil {
+		return n, fmt.Errorf("prune check results: %w", err)
+	}
 	return n, nil
 }
 
-// PruneAlertLogs deletes alert logs older than the given number of days.
-// Returns the number of deleted rows.
+// PruneAlertLogs deletes alert logs older than the given number of days, in
+// short batches (see pruneOlderThan). Returns the number of deleted rows,
+// also when it stops early on an error or a canceled ctx.
 func (s *SQLiteStore) PruneAlertLogs(ctx context.Context, retentionDays int) (int64, error) {
-	res, err := s.db.ExecContext(ctx,
-		`DELETE FROM alert_log
-		WHERE sent_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ? || ' days')`,
-		fmt.Sprintf("-%d", retentionDays),
-	)
+	if retentionDays < 1 {
+		return 0, fmt.Errorf("prune alert logs: retention of %d days refused (must be at least 1)", retentionDays)
+	}
+	n, err := s.pruneOlderThan(ctx, "alert_log", "sent_at", retentionCutoff(retentionDays))
 	if err != nil {
-		return 0, fmt.Errorf("prune alert logs: %w", err)
+		return n, fmt.Errorf("prune alert logs: %w", err)
+	}
+	return n, nil
+}
+
+// retentionCutoff is the timestamp before which rows are pruned: now minus
+// retentionDays whole days (the same instant as SQLite's
+// strftime(..., 'now', '-N days')), in the stored text format.
+func retentionCutoff(retentionDays int) string {
+	return time.Now().UTC().AddDate(0, 0, -retentionDays).Format(timeFormat)
+}
+
+// Pruning batch defaults (see pruneOlderThan). Measured on 8.6M check
+// results with 100 writes/s (README, "Database: retention and durability"):
+// a window of 2000 ids holds the write lock for 15-30 ms on a laptop SSD; a
+// 2.2M row backlog takes ~37 s and writers waited at most ~350 ms (p99
+// ~70 ms). Windows of 1000 or a 100 ms pause cut the worst wait to ~110-190
+// ms but made the backlog 2-4 times slower.
+const (
+	defaultPruneWindow   = 2000
+	defaultPruneMinPause = 20 * time.Millisecond
+	pruneBusyRetries     = 5
+	pruneBusyBackoff     = time.Second
+)
+
+// pruneOlderThan deletes the rows of table whose timeCol is before cutoff
+// without holding SQLite's write lock for long, so concurrent writers (check
+// results, heartbeats, API) keep going while a large backlog is deleted.
+//
+// A single DELETE ... WHERE timeCol < cutoff scans the whole table (no index
+// starts with the time column) inside one write transaction: seconds on a
+// large table, longer than busy_timeout, so concurrent inserts failed.
+// Instead:
+//
+//  1. Upper bound, read-only (no write lock): for every monitor_id present in
+//     the table (walked with MIN(monitor_id) > ?, one index seek each), the
+//     highest id among its rows older than cutoff, through the index that
+//     starts with monitor_id ((monitor_id, checked_at) for check_results).
+//     Every row to delete has id <= hi.
+//  2. Delete in id windows: DELETE ... WHERE id BETWEEN lo AND lo+window-1
+//     AND timeCol < cutoff, each its own short transaction. Ids are
+//     AUTOINCREMENT and rows are inserted roughly in time order, so old rows
+//     are at the low end of the table and a window touches few, contiguous
+//     pages. The timeCol test keeps the retention semantics exact: a
+//     newer row inside a window is kept. Each window starts at the next old
+//     row, found by a read-only probe, so id ranges without old rows (empty,
+//     or holding only rows inside retention below a stray old row with a
+//     high id) cost no write transaction.
+//  3. Between windows, pause at least as long as the window held the lock
+//     (and at least pruneMinPause): SQLite's busy handler polls with growing
+//     sleeps, so without a pause a waiting writer can keep missing the short
+//     gaps between batches.
+//
+// ctx is checked before each window, ends the pause at once and the wait for
+// a pooled connection; a window already started runs to completion (at most
+// busy_timeout waiting for the write lock plus the window itself), so the
+// count returned is exact. There
+// is no saved position: a later run starts again from the lowest remaining
+// id and only redoes the read-only step 1. A window that fails with
+// SQLITE_BUSY (writers held the lock for all of busy_timeout) is retried
+// after a backoff, pruneBusyRetries times in a row at most.
+func (s *SQLiteStore) pruneOlderThan(ctx context.Context, table, timeCol, cutoff string) (int64, error) {
+	window := s.pruneWindow
+	if window <= 0 {
+		window = defaultPruneWindow
+	}
+	minPause := s.pruneMinPause
+	if minPause <= 0 {
+		minPause = defaultPruneMinPause
+	}
+
+	// 1. Upper bound.
+	hi := int64(-1)
+	for cur := int64(math.MinInt64); ; {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		var next sql.NullInt64
+		if err := s.db.QueryRowContext(ctx,
+			"SELECT MIN(monitor_id) FROM "+table+" WHERE monitor_id > ?", cur,
+		).Scan(&next); err != nil {
+			return 0, err
+		}
+		if !next.Valid {
+			break
+		}
+		cur = next.Int64
+		var maxID sql.NullInt64
+		if err := s.db.QueryRowContext(ctx,
+			"SELECT MAX(id) FROM "+table+" WHERE monitor_id = ? AND "+timeCol+" < ?", cur, cutoff,
+		).Scan(&maxID); err != nil {
+			return 0, err
+		}
+		if maxID.Valid && maxID.Int64 > hi {
+			hi = maxID.Int64
+		}
+	}
+	if hi < 0 {
+		return 0, nil
+	}
+
+	// 2-3. Delete in id windows.
+	var total int64
+	busyRetries := 0
+	lo := int64(math.MinInt64)
+	for {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		// Next old row from lo, read-only (no write lock): rows inside
+		// retention are skipped without a write transaction each, so a stray
+		// old row with a high id (e.g. after the clock stepped backwards)
+		// costs one rowid scan, not one window per 2000 ids up to it. The
+		// scan stops at hi even if the row there was deleted meanwhile
+		// (e.g. its monitor was deleted): no row above hi is old.
+		var next sql.NullInt64
+		if err := s.db.QueryRowContext(ctx,
+			"SELECT MIN(id) FROM "+table+" WHERE id >= ? AND id <= ? AND "+timeCol+" < ?", lo, hi, cutoff,
+		).Scan(&next); err != nil {
+			return total, err
+		}
+		if !next.Valid || next.Int64 > hi {
+			return total, nil
+		}
+		lo = next.Int64
+		end := hi
+		if lo <= hi-int64(window) {
+			end = lo + int64(window) - 1
+		}
+		n, held, err := s.deleteWindow(ctx, table, timeCol, cutoff, lo, end)
+		if err != nil {
+			if busyRetries < pruneBusyRetries && isTransientTxError(err) {
+				busyRetries++
+				if err := sleepCtx(ctx, pruneBusyBackoff); err != nil {
+					return total, err
+				}
+				continue
+			}
+			return total, err
+		}
+		busyRetries = 0
+		total += n
+		if s.pruneAfterBatch != nil {
+			s.pruneAfterBatch(n)
+		}
+		if end >= hi {
+			return total, nil
+		}
+		lo = end + 1
+		if err := sleepCtx(ctx, max(held, minPause)); err != nil {
+			return total, err
+		}
+	}
+}
+
+// deleteWindow deletes the rows of one id window older than cutoff and
+// reports how many and how long the statement took. Waiting for a pooled
+// connection follows ctx (an exhausted pool must not block shutdown); once it
+// has one, the statement runs to completion even if ctx is canceled
+// meanwhile (one window is short): an interrupted statement is rolled back,
+// but the driver may also report ctx's error for a statement that did
+// commit, and the count would be wrong. Its own wait for the write lock is
+// bounded by busy_timeout.
+func (s *SQLiteStore) deleteWindow(ctx context.Context, table, timeCol, cutoff string, lo, end int64) (int64, time.Duration, error) {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer conn.Close()
+	start := time.Now()
+	res, err := conn.ExecContext(context.WithoutCancel(ctx),
+		"DELETE FROM "+table+" WHERE id BETWEEN ? AND ? AND "+timeCol+" < ?", lo, end, cutoff)
+	held := time.Since(start)
+	if err != nil {
+		return 0, held, err
 	}
 	n, _ := res.RowsAffected()
-	return n, nil
+	return n, held, nil
+}
+
+// sleepCtx waits for d or until ctx is done, whichever comes first.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 func (s *SQLiteStore) InsertAlertLog(ctx context.Context, al *model.AlertLog) error {
@@ -2219,6 +2536,10 @@ func (s *SQLiteStore) GetUserIDByAPIKey(ctx context.Context, key string) (int64,
 	hash := sha256.Sum256([]byte(key))
 	keyHash := hex.EncodeToString(hash[:])
 
+	type candidate struct {
+		id, userID int64
+		hash       string
+	}
 	rows, err := s.db.QueryContext(ctx,
 		"SELECT id, user_id, key_hash FROM api_keys WHERE prefix = ?",
 		prefix,
@@ -2226,21 +2547,30 @@ func (s *SQLiteStore) GetUserIDByAPIKey(ctx context.Context, key string) (int64,
 	if err != nil {
 		return 0, fmt.Errorf("query api keys: %w", err)
 	}
-	defer rows.Close()
-
+	var candidates []candidate
 	for rows.Next() {
-		var id, userID int64
-		var storedHash string
-		if err := rows.Scan(&id, &userID, &storedHash); err != nil {
+		var c candidate
+		if err := rows.Scan(&c.id, &c.userID, &c.hash); err != nil {
+			rows.Close()
 			return 0, fmt.Errorf("scan api key: %w", err)
 		}
-		if storedHash == keyHash {
+		candidates = append(candidates, c)
+	}
+	// Close the cursor before the UPDATE: holding its connection while
+	// waiting for another one deadlocks a bounded pool under concurrent
+	// requests (see NewSQLiteWithOptions). As before, an iteration error
+	// after the matching row does not reject the key (nor is it reported
+	// when no row matched).
+	rows.Close()
+
+	for _, c := range candidates {
+		if c.hash == keyHash {
 			now := time.Now().UTC().Format(timeFormat)
 			_, _ = s.db.ExecContext(ctx,
 				"UPDATE api_keys SET last_used_at = ? WHERE id = ?",
-				now, id,
+				now, c.id,
 			)
-			return userID, nil
+			return c.userID, nil
 		}
 	}
 

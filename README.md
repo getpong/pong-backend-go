@@ -225,6 +225,29 @@ The header must be one your proxy always overwrites, and the server must only be
 
 The HTTP server also closes connections that do not send their request headers within 10 seconds or their whole request within 30 seconds, gives each response 60 seconds, and accepts at most 64 KiB of request headers.
 
+### Database: retention and durability
+
+**Retention.** Check results and alert logs older than `RETENTION_DAYS` are deleted at startup and then every 24 hours. `RETENTION_DAYS=0` (or any negative value) disables pruning: everything is kept (a warning is logged at startup). Earlier versions deleted all check results and alert logs with `0`, and nothing with a negative value. The pruner deletes in small batches (2000 row ids per transaction, each holding SQLite's write lock for a few tens of milliseconds) and pauses between batches, so checks, heartbeats and the API keep writing while it runs; a large backlog (for example after lowering `RETENTION_DAYS`) takes minutes instead of blocking writes. Stopping the server interrupts it after the current batch; the next start continues. The log shows `pruned check results` with the number deleted and the time taken.
+
+Earlier versions deleted everything in one statement that scanned the whole `check_results` table while holding the write lock. Once the table had a few million rows this took longer than the 5 second lock timeout, and check results written meanwhile failed and were lost (`failed to save check result ... database is locked`). Measured on a laptop SSD with 8.6 million check results (300 monitors, 120 days) and 100 check results written per second: the old daily prune held the lock for 3.3 to 4.8 seconds (3.5 seconds even with nothing to delete), and deleting a 30-day backlog (2.2 million rows) held it for 6 to 12 seconds, during which inserts failed. The batched pruner takes 1.3 seconds for the daily prune and 37 seconds for that backlog; no insert failed and the slowest one waited under 350 ms (35 ms without pruning). Slower disks (small cloud volumes) make each batch and the whole prune slower; the pause between batches grows with the batch time, so writers keep at least half of the time.
+
+**Durability (`SQLITE_SYNCHRONOUS`).** The database runs in WAL mode with `synchronous=NORMAL` by default (earlier versions used SQLite's default, `FULL`):
+
+- `NORMAL`: a commit is written to the WAL file but not fsynced. The WAL is fsynced at each checkpoint: SQLite checkpoints on its own after about 4 MB of WAL (1000 pages), which a quiet server can take hours to write, so the server also checkpoints every minute. If the process crashes or is killed, nothing committed is lost. If the machine loses power or the OS crashes, the commits made since the last checkpoint may be rolled back: normally up to about one minute of writes (check results, but also monitor, contact and API key changes and email verifications made in that minute); a commit made while a read that started before it was still running waits for the next checkpoint after that read. The database is never corrupted.
+- `FULL`: the WAL is also fsynced on every commit, so a committed transaction survives a power loss, at the cost of one fsync per write. With a real flush on every fsync (as on Linux), a single writer on a laptop SSD committed about 210 check results per second with `FULL` and 8,400 with `NORMAL`; on a cloud volume where an fsync takes a few milliseconds, `FULL` caps writes at a few hundred per second, shared by checks, heartbeats and the API.
+
+Set `SQLITE_SYNCHRONOUS=FULL` if you need every committed write to survive a power loss (for example on hardware without a reliable write cache).
+
+**Connections.** The server opens at most `max(32, WORKER_COUNT + 16)` SQLite connections (each has its own page cache, up to about 2 MB); earlier versions had no limit, and a burst of slow API reads could open hundreds of them.
+
+Upgrading:
+
+- The default `synchronous` setting changes from `FULL` to `NORMAL` (see above); set `SQLITE_SYNCHRONOUS=FULL` to keep the old behaviour.
+- `RETENTION_DAYS=0` now disables pruning instead of deleting all history.
+- On shutdown the server waits up to 10 seconds for in-flight HTTP requests, then up to 10 seconds for the scheduler, alerter, pruner (which finishes its current batch: at most the 5 second lock timeout plus the batch) and the checkpointer, then exits. Docker sends `SIGKILL` 10 seconds after `SIGTERM` by default (`stop_grace_period` in Compose, `--stop-timeout` for `docker run`); being killed at that point is safe for the database (committed data is kept, unfinished transactions roll back), set 25s or more to let the server finish cleanly.
+- The migration `007_drop_redundant_check_results_index.sql` runs automatically at startup and drops the index `idx_check_results_monitor_id`, which duplicated the `(monitor_id, checked_at)` index. On a large database it delays startup by a few seconds (2.3 seconds for 8.6 million check results on a laptop SSD, longer on slow disks); the freed space is reused by new rows, the file does not shrink (run `VACUUM` offline if you want the space back). The first prune after the upgrade may run for a while if a backlog accumulated (for example because earlier prunes failed); it runs in the background.
+- The `-wal` file next to the database no longer grows with the size of a prune: deleting a 2.2 million row backlog in one statement grew it to about 190 MB, the batched prune keeps it between 10 and 45 MB (SQLite does not shrink it afterwards while the server runs).
+
 ## Configuration
 
 | Variable | Default | Description |
@@ -237,7 +260,8 @@ The HTTP server also closes connections that do not send their request headers w
 | `DATABASE_PATH` | `data/ghm.db` | SQLite database path |
 | `WORKER_COUNT` | `20` | Concurrent check workers |
 | `CHECK_TICK_SECONDS` | `1` | Scheduler tick interval |
-| `RETENTION_DAYS` | `90` | Days to keep check results and alert logs |
+| `RETENTION_DAYS` | `90` | Days to keep check results and alert logs; `0` or negative disables pruning (keep everything), see [Database](#database-retention-and-durability) |
+| `SQLITE_SYNCHRONOUS` | `NORMAL` | SQLite `synchronous` setting, `NORMAL` or `FULL`: with `NORMAL` the last commits can be lost on power loss or OS crash (not on a crash of the server process), see [Database](#database-retention-and-durability); invalid values stop startup |
 | `SMTP_HOST` | — | SMTP server for email alerts |
 | `SMTP_PORT` | — | SMTP port (typically 587) |
 | `SMTP_USER` | — | SMTP username |

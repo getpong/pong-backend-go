@@ -14,22 +14,27 @@ import (
 )
 
 type Config struct {
-	Port              string
-	DatabasePath      string
-	Auth0Domain       string
-	Auth0Audience     string
-	AdminAPIKey       string
-	BaseURL           string
-	SMTPHost          string
-	SMTPPort          string
-	SMTPUser          string
-	SMTPPass          string
-	SMTPFrom          string
-	SMTPFromNoreply   string
-	WorkerCount       int
-	CheckTickSeconds  int
+	Port             string
+	DatabasePath     string
+	Auth0Domain      string
+	Auth0Audience    string
+	AdminAPIKey      string
+	BaseURL          string
+	SMTPHost         string
+	SMTPPort         string
+	SMTPUser         string
+	SMTPPass         string
+	SMTPFrom         string
+	SMTPFromNoreply  string
+	WorkerCount      int
+	CheckTickSeconds int
+	// RetentionDays is RETENTION_DAYS; 0 (also for negative values) means
+	// pruning is disabled.
 	RetentionDays     int
 	EnforcePlanLimits bool
+	// SQLiteSynchronous is SQLITE_SYNCHRONOUS ("NORMAL" or "FULL"; empty
+	// means the store's default, NORMAL).
+	SQLiteSynchronous string
 	// RequireEmailVerificationOverride is REQUIRE_EMAIL_VERIFICATION when
 	// set (nil otherwise); use RequireEmailVerification for the effective
 	// policy.
@@ -116,10 +121,25 @@ func Load() (*Config, error) {
 		cfg.CheckTickSeconds = n
 	}
 
+	if v := os.Getenv("SQLITE_SYNCHRONOUS"); v != "" {
+		switch u := strings.ToUpper(strings.TrimSpace(v)); u {
+		case "NORMAL", "FULL":
+			cfg.SQLiteSynchronous = u
+		default:
+			return nil, fmt.Errorf("invalid SQLITE_SYNCHRONOUS %q: must be NORMAL or FULL", v)
+		}
+	}
+
 	if v := os.Getenv("RETENTION_DAYS"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil {
 			return nil, fmt.Errorf("invalid RETENTION_DAYS %q: %w", v, err)
+		}
+		// 0 or less disables pruning (keep forever). Earlier versions
+		// deleted everything with 0 and, by accident, nothing with a
+		// negative value; neither may wipe recent data.
+		if n < 0 {
+			n = 0
 		}
 		cfg.RetentionDays = n
 	}

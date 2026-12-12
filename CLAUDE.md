@@ -29,7 +29,7 @@ Uptime/health monitoring REST API built in Go.
 - `internal/crypto/` — AES-256-GCM encryption for monitor credentials
 - `internal/model/` — domain types
 - `internal/config/` — env var parsing
-- `internal/pruner/` — data pruning for check results and alert logs
+- `internal/checker/pruner.go` — data pruning loop for check results and alert logs (batched deletes in `internal/store/sqlite.go`)
 - `migrations/` — SQL migration files
 
 ## API Routes
@@ -70,8 +70,11 @@ Routes are defined in `internal/api/router.go`.
 - Store layer uses interfaces (CheckerStore, AlerterStore, PrunerStore, APIStore) for backend swappability
 - Monitor credentials encrypted at rest with AES-256-GCM (ENCRYPTION_KEY env var)
 - Status pages use token-based public URLs with optional password protection
-- Pruner runs on a schedule, deleting check results and alert logs older than configurable retention period
-- Data pruning: check results and alert logs are pruned based on `RETENTION_DAYS`
+- Pruner runs on a schedule (at startup, then every 24h), deleting check results and alert logs older than `RETENTION_DAYS`
+- Data pruning (`pruneOlderThan` in `sqlite.go`): never one big `DELETE` (it scanned the whole table under the write lock for seconds and made concurrent check-result inserts fail after `busy_timeout`). It finds the highest old id per monitor through the `monitor_id`-first index (read-only), then deletes in id windows (`DELETE ... WHERE id BETWEEN ? AND ? AND checked_at < cutoff`, 2000 ids, ~15-30 ms each on a laptop SSD), each its own transaction, pausing at least as long as the window held the lock (min 20 ms) so writers waiting in SQLite's busy handler get in; BUSY on a window is retried. Each window starts at the next old row found by a read-only probe (`MIN(id) WHERE id >= ? AND id <= hi AND checked_at < ?`, a bounded rowid range search), so ranges with no old rows cost no write transaction. A window gets its pooled connection with ctx (an exhausted pool cannot block shutdown) and then runs to completion (`context.WithoutCancel`: exact counts, at most busy_timeout + the window); ctx is checked between windows, so a canceled run stops after the current window and the next run resumes (no saved state needed). Same for `alert_log` (`sent_at`). `RETENTION_DAYS` < 1 disables pruning (config maps negatives to 0, the pruner idles, the store refuses retention < 1)
+- SQLite settings (`NewSQLiteWithOptions`): DSN pragmas `busy_timeout(5000)`, `journal_mode(WAL)`, `foreign_keys(1)`, `synchronous(NORMAL|FULL)` (`SQLITE_SYNCHRONOUS`, default NORMAL), applied by the modernc driver on every new pooled connection. Pool: `SetMaxOpenConns` = `Options.MaxOpenConns` (main: `max(32, WORKER_COUNT+16)`, workers hold a connection while waiting for the write lock); idle limit left at the default 2 on purpose (more idle connections rotate writes over more connections, each dropping its page cache after another's write: median write time doubled on a large DB). Never hold a connection (cursor, tx, Conn) while asking `s.db` for another: `TestEveryStoreMethodWorksWithOneConnection` runs every exported store method on a 1-connection pool and must get a step for every new method; it only covers the paths its data exercises, so a method with data-dependent queries (status, match/no match, error paths) needs matching data or steps there; `SaveCheckResult`'s `decide` must not call the store. Periodic `PRAGMA wal_checkpoint(PASSIVE)` every minute (`RunCheckpoints`, started in main) bounds what synchronous=NORMAL can lose on power loss to about a minute
+- Do not hold a `rows` cursor open while running another query on `s.db` (e.g. `ListMonitors`, `ListStatusPages`, `GetUserIDByAPIKey` read all rows, close, then query again): with a bounded pool, concurrent calls deadlock
+- Shutdown: HTTP drain up to 10s, then up to 10s (`componentStopTimeout`) for scheduler, alerter, pruner, checkpointer; normally they stop and the DB is closed. Only if they have not stopped by then does main log an error and `os.Exit(1)` without closing the DB (`db.Close` would wait for their in-flight queries)
 - Plan limits enforced when `ENFORCE_PLAN_LIMITS=true` (monitor count, min interval, contact count)
 - Auth0 is optional: set `ADMIN_API_KEY` for API-key-only mode (self-hosted)
 - HTTP server limits are constants in `cmd/server/main.go` (read header 10s, read 30s, write 60s, idle 120s, 64 KiB headers); the write timeout must stay above the slowest handler (contact test button, up to ~15s SMTP)
@@ -96,7 +99,8 @@ Routes are defined in `internal/api/router.go`.
 - `PORT` (default: `8080`)
 - `WORKER_COUNT` (default: `20`)
 - `CHECK_TICK_SECONDS` (default: `1`)
-- `RETENTION_DAYS` (default: `90`) — how long to keep check results and alert logs
+- `RETENTION_DAYS` (default: `90`) — how long to keep check results and alert logs; `0` or negative disables pruning
+- `SQLITE_SYNCHRONOUS` (`NORMAL`/`FULL`, case-insensitive, invalid values stop startup; default: `NORMAL`) — SQLite `synchronous` pragma; NORMAL in WAL mode can lose the last commits on power loss/OS crash (not on a process crash), never corrupts
 - `ENFORCE_PLAN_LIMITS` (default: `false`) — enable plan-based resource limits
 - `REQUIRE_EMAIL_VERIFICATION` (`true`/`false`, invalid values stop startup; default: `true` when `AUTH0_DOMAIN` or `AUTH0_AUDIENCE` is set and `SMTP_HOST` is set, else `false`) — require new email contacts to confirm before receiving alerts. Policy logged at startup (`cfg.RequireEmailVerification()`, `EmailVerificationReason()`)
 - `ALLOW_PRIVATE_TARGETS` (`true`/`false`; default: `false` when `AUTH0_DOMAIN` or `AUTH0_AUDIENCE` is set, even partially; `true` only in pure API-key-only mode) — allow monitors and webhook/Slack contacts to reach private, loopback, link-local and other non-public addresses

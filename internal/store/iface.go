@@ -38,7 +38,10 @@ type CheckerStore interface {
 	// snapshot the check was dispatched from) and returns the state to write.
 	// If decide returns Discard, nothing is written and SaveCheckResult
 	// returns nil. The returned values are those decide was called with and
-	// returned; they are only meaningful when err is nil.
+	// returned; they are only meaningful when err is nil. decide must not
+	// call the store: it runs while the transaction holds a pooled
+	// connection (and the write lock), so a store call from it could wait
+	// for a second connection forever.
 	SaveCheckResult(ctx context.Context, monitorID int64, result *model.CheckResult, decide func(cur MonitorCheckState) CheckStateUpdate) (MonitorCheckState, CheckStateUpdate, error)
 }
 
@@ -66,7 +69,11 @@ type AlerterStore interface {
 	InsertAlertLog(ctx context.Context, al *model.AlertLog) error
 }
 
-// PrunerStore is consumed by the pruner to delete old data.
+// PrunerStore is consumed by the pruner to delete old data. The methods
+// delete rows older than retentionDays in short batches so that concurrent
+// writers are not blocked, stop when ctx is done (returning ctx's error), and
+// return the number of rows deleted, also when they stop early; a later call
+// finishes the job.
 type PrunerStore interface {
 	PruneCheckResults(ctx context.Context, retentionDays int) (int64, error)
 	PruneAlertLogs(ctx context.Context, retentionDays int) (int64, error)
