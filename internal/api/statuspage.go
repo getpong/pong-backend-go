@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -8,7 +9,9 @@ import (
 	"html/template"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -19,9 +22,9 @@ import (
 
 // StatusPageHandler handles status page CRUD and public view endpoints.
 type StatusPageHandler struct {
-	store    store.APIStore
-	tmpl     *template.Template
-	pwdTmpl  *template.Template
+	store   store.APIStore
+	tmpl    *template.Template
+	pwdTmpl *template.Template
 }
 
 // NewStatusPageHandler creates a new StatusPageHandler and parses the templates.
@@ -234,10 +237,89 @@ func (h *StatusPageHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// cookieValue computes the session cookie value for a status page.
-func cookieValue(token string, pageID int64) string {
-	h := sha256.Sum256([]byte(token + ":" + strconv.FormatInt(pageID, 10)))
-	return hex.EncodeToString(h[:])
+// statusPageSessionTTL is how long a status page password session lasts.
+const statusPageSessionTTL = 24 * time.Hour
+
+// maxSessionCookieLen bounds the cookie value we are willing to parse:
+// up to 20 digits of expiry, a dot and 64 hex chars of MAC.
+const maxSessionCookieLen = 96
+
+// sessionCookieName returns the name of the password session cookie for a page.
+func sessionCookieName(pageID int64) string {
+	return fmt.Sprintf("sp_%d", pageID)
+}
+
+// sessionKey derives the HMAC key for a page's session cookies from its bcrypt
+// password hash. The hash is never exposed by the API and changes whenever the
+// password changes (bcrypt uses a fresh random salt), so every cookie issued
+// before a password change or removal stops verifying.
+func sessionKey(passwordHash string) []byte {
+	k := sha256.Sum256([]byte("pong-statuspage-session:" + passwordHash))
+	return k[:]
+}
+
+func sessionMAC(passwordHash string, pageID, expiry int64) []byte {
+	mac := hmac.New(sha256.New, sessionKey(passwordHash))
+	mac.Write([]byte(strconv.FormatInt(pageID, 10) + ":" + strconv.FormatInt(expiry, 10)))
+	return mac.Sum(nil)
+}
+
+// mintSessionCookieValue returns "<expiryUnix>.<hex(HMAC-SHA256(key, pageID:expiryUnix))>".
+func mintSessionCookieValue(page *model.StatusPage, expiry time.Time) string {
+	exp := expiry.Unix()
+	return strconv.FormatInt(exp, 10) + "." + hex.EncodeToString(sessionMAC(page.PasswordHash, page.ID, exp))
+}
+
+// verifySessionCookieValue reports whether value is a valid, unexpired session
+// cookie for page. Any malformed input yields false.
+func verifySessionCookieValue(page *model.StatusPage, value string, now time.Time) bool {
+	if page.PasswordHash == "" || value == "" || len(value) > maxSessionCookieLen {
+		return false
+	}
+	expStr, macHex, ok := strings.Cut(value, ".")
+	if !ok || expStr == "" || macHex == "" {
+		return false
+	}
+	exp, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil {
+		return false
+	}
+	nowUnix := now.Unix()
+	// Expired, or further in the future than we ever issue (one minute of skew allowed).
+	if exp <= nowUnix || exp > nowUnix+int64(statusPageSessionTTL/time.Second)+60 {
+		return false
+	}
+	got, err := hex.DecodeString(macHex)
+	if err != nil || len(got) != sha256.Size {
+		return false
+	}
+	return hmac.Equal(got, sessionMAC(page.PasswordHash, page.ID, exp))
+}
+
+// isSecureRequest reports whether the client reached us over HTTPS, either
+// directly or through a TLS-terminating proxy.
+func isSecureRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	proto, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
+	return strings.EqualFold(strings.TrimSpace(proto), "https")
+}
+
+// statusPagePath is the public path of a status page, used to scope its cookie.
+func statusPagePath(page *model.StatusPage) string {
+	return "/status/" + url.PathEscape(page.Token)
+}
+
+// hasValidSession reports whether the request carries a valid session cookie
+// for a password-protected page. It is the single check guarding every public
+// response that exposes protected page data.
+func hasValidSession(r *http.Request, page *model.StatusPage) bool {
+	c, err := r.Cookie(sessionCookieName(page.ID))
+	if err != nil {
+		return false
+	}
+	return verifySessionCookieValue(page, c.Value, time.Now())
 }
 
 // PublicView serves the HTML status page for a given token.
@@ -256,10 +338,8 @@ func (h *StatusPageHandler) PublicView(w http.ResponseWriter, r *http.Request) {
 
 	// Password protection check.
 	if page.PasswordHash != "" {
-		cookieName := fmt.Sprintf("sp_%d", page.ID)
-		expectedCookie := cookieValue(page.Token, page.ID)
-
 		if r.Method == http.MethodPost {
+			r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
 			if err := r.ParseForm(); err != nil {
 				respondError(w, http.StatusBadRequest, "invalid form")
 				return
@@ -274,21 +354,23 @@ func (h *StatusPageHandler) PublicView(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			// Correct password — set cookie and redirect.
+			expiry := time.Now().Add(statusPageSessionTTL)
 			http.SetCookie(w, &http.Cookie{
-				Name:     cookieName,
-				Value:    expectedCookie,
-				Path:     "/",
+				Name:     sessionCookieName(page.ID),
+				Value:    mintSessionCookieValue(page, expiry),
+				Path:     statusPagePath(page),
 				HttpOnly: true,
+				Secure:   isSecureRequest(r),
 				SameSite: http.SameSiteLaxMode,
-				Expires:  time.Now().Add(24 * time.Hour),
+				Expires:  expiry,
+				MaxAge:   int(statusPageSessionTTL / time.Second),
 			})
 			http.Redirect(w, r, r.URL.Path, http.StatusSeeOther)
 			return
 		}
 
 		// GET — check cookie.
-		c, err := r.Cookie(cookieName)
-		if err != nil || c.Value != expectedCookie {
+		if !hasValidSession(r, page) {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			h.pwdTmpl.ExecuteTemplate(w, "password.html", passwordPageData{
 				Name: page.Name,
