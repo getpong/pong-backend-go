@@ -282,9 +282,11 @@ func TestGetDueMonitorsNonPositiveInterval(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Checked in the current second: not due (before the fix, due on
-		// every tick because "now - 0 seconds" >= last_checked_at).
-		setTimes(t, s, id, "", ts(0))
+		// Checked just now: not due (before the fix, due on every tick
+		// because "now - 0 seconds" >= last_checked_at). Stored one second
+		// ahead: timestamps have one-second precision, so ts(0) would count
+		// as due if the clock crossed a second boundary before the query.
+		setTimes(t, s, id, "", ts(time.Second))
 		if isDue(t, s, id) {
 			t.Fatalf("interval %d: http monitor checked just now is due", interval)
 		}
@@ -293,8 +295,8 @@ func TestGetDueMonitorsNonPositiveInterval(t *testing.T) {
 			t.Fatalf("interval %d: http monitor not due after 1s", interval)
 		}
 
-		// Heartbeat pinged and evaluated just now: not due.
-		setTimes(t, s, hb, ts(0), ts(0))
+		// Heartbeat pinged and evaluated just now (one second ahead, as above): not due.
+		setTimes(t, s, hb, ts(time.Second), ts(time.Second))
 		if isDue(t, s, hb) {
 			t.Fatalf("interval %d: heartbeat pinged just now is due", interval)
 		}
