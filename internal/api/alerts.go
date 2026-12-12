@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -8,7 +9,6 @@ import (
 	"html/template"
 	"log/slog"
 	"net/http"
-	"net/smtp"
 	"time"
 
 	"github.com/getpong/pong-backend-go/internal/alerter"
@@ -308,6 +308,9 @@ func (h *AlertHandler) ResendVerification(w http.ResponseWriter, r *http.Request
 	respondJSON(w, http.StatusOK, map[string]string{"status": "sent"})
 }
 
+// verificationEmailTimeout bounds sending one verification email.
+const verificationEmailTimeout = 30 * time.Second
+
 func (h *AlertHandler) sendVerificationEmail(to, token string) {
 	cfg := h.cfg
 	if cfg.SMTPHost == "" {
@@ -332,10 +335,12 @@ func (h *AlertHandler) sendVerificationEmail(to, token string) {
 		from, to, subject, body,
 	)
 
-	addr := fmt.Sprintf("%s:%s", cfg.SMTPHost, cfg.SMTPPort)
-	auth := smtp.PlainAuth("", cfg.SMTPUser, cfg.SMTPPass, cfg.SMTPHost)
+	// The SMTP conversation is bounded by the alerter's SMTP send timeout; this
+	// outer deadline is only a backstop for the background goroutine.
+	ctx, cancel := context.WithTimeout(context.Background(), verificationEmailTimeout)
+	defer cancel()
 
-	if err := smtp.SendMail(addr, auth, from, []string{to}, []byte(msg)); err != nil {
+	if err := alerter.SendRawMail(ctx, cfg, from, to, []byte(msg)); err != nil {
 		slog.Error("failed to send verification email", "to", to, "error", err)
 	}
 }

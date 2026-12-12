@@ -1,7 +1,6 @@
 package alerter
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -16,6 +15,7 @@ type slackMessage struct {
 }
 
 // SendSlack posts a formatted alert message to a Slack incoming webhook URL.
+// The delivery is bounded by httpSendTimeout regardless of ctx.
 func SendSlack(ctx context.Context, webhookURL string, event model.StateChangeEvent) error {
 	statusEmoji := ":white_check_mark:"
 	if event.NewStatus == "down" {
@@ -40,20 +40,16 @@ func SendSlack(ctx context.Context, webhookURL string, event model.StateChangeEv
 		return fmt.Errorf("marshal slack payload: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, webhookURL, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("create slack request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
+	header := http.Header{}
+	header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	status, err := postJSON(ctx, webhookURL, body, header)
 	if err != nil {
 		return fmt.Errorf("send slack message: %w", err)
 	}
-	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("slack webhook returned status %d", resp.StatusCode)
+	if status != http.StatusOK {
+		return fmt.Errorf("slack webhook returned status %d", status)
 	}
 
 	return nil
