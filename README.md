@@ -255,6 +255,8 @@ The HTTP server also closes connections that do not send their request headers w
 
 Either `ADMIN_API_KEY` or `AUTH0_DOMAIN` must be set.
 
+With Auth0, the server fetches the tenant's signing keys (JWKS) when the first Auth0 token arrives, refreshes them in the background once they are 5 minutes old, and refetches them before use once they are 10 minutes old. It contacts Auth0 at most once every 15 seconds, whatever clients send. A key removed at Auth0 stops being accepted at the latest 10 minutes after the last successful fetch, or, while fetches are failing, 10 minutes after the last failed attempt, and never later than 6 hours after the last successful fetch. If Auth0 cannot be reached, the last keys fetched therefore keep working for up to 6 hours; when no usable keys are available, requests with an Auth0 token get `503` with `Retry-After` (not `401`, so the web app does not log users out), and API keys keep working.
+
 Generate an encryption key with `openssl rand -hex 32`.
 
 ## Architecture

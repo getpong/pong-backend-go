@@ -13,12 +13,13 @@ import (
 	"log/slog"
 	"math/big"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/getpong/pong-backend-go/internal/store"
-	"time"
 )
 
 type contextKey string
@@ -41,13 +42,76 @@ type APIKeyValidator interface {
 	GetUserIDByAPIKey(ctx context.Context, key string) (int64, error)
 }
 
-// jwksCache caches RSA public keys fetched from Auth0's JWKS endpoint.
+// JWKS cache tuning. Fixed on purpose: they bound the outbound traffic to
+// Auth0 that unauthenticated requests can cause, and how long a key removed
+// at Auth0 keeps being accepted.
+//
+// Ages are measured from the start of a fetch. A key removed at Auth0 is
+// accepted until jwksMaxAge (10 min) after the start of the last successful
+// fetch or, while fetches are failing, until jwksMaxAge after the start of
+// the last failed attempt; never past jwksMaxStale (6 h) after the last
+// successful fetch. This holds with or without traffic: a request past these
+// limits waits for a fetch instead of using the cached keys.
+const (
+	// jwksTTL: younger keys are used with no outbound request.
+	jwksTTL = 5 * time.Minute
+	// jwksMaxAge: between jwksTTL and this age, keys are used immediately and
+	// a background fetch replaces them. Past it, a request waits (at most
+	// jwksFetchTimeout) for a fetch and uses the cached keys only if that
+	// fetch fails.
+	jwksMaxAge = 10 * time.Minute
+	// jwksMaxStale: while fetches fail, keys are used until they reach this
+	// age; then tokens get 503. Within it, a request waits for a fetch only
+	// when the last failed attempt started jwksMaxAge or more ago (a quiet
+	// server); with traffic, background attempts start every
+	// jwksMinRefreshInterval, so nobody waits.
+	jwksMaxStale = 6 * time.Hour
+	// jwksMinRefreshInterval is the minimum time between two fetch attempts,
+	// successful or not, whatever triggers them (unknown kid, age, cold
+	// cache). At most one fetch is in flight at a time.
+	jwksMinRefreshInterval = 15 * time.Second
+	// jwksFetchTimeout bounds one fetch (connect, headers and body).
+	jwksFetchTimeout = 5 * time.Second
+	// jwksMaxBytes caps the JWKS response body (Auth0's is a few KB).
+	jwksMaxBytes = 256 << 10
+)
+
+var (
+	// errJWKSUnavailable: no usable key set could be obtained (cold cache or
+	// cache too old, and the fetch failed or is rate limited after a failure).
+	// The token may be valid; the client should retry later (503), not log the
+	// user out.
+	errJWKSUnavailable = errors.New("signing keys unavailable")
+	// errJWKSUnknownKey: a recent successful fetch does not contain the
+	// token's kid (401).
+	errJWKSUnknownKey = errors.New("signing key not found")
+)
+
+// jwksCache caches RSA public keys fetched from Auth0's JWKS endpoint. See
+// the constants above for the timing. Fetches are single-flight and rate
+// limited to one start per jwksMinRefreshInterval, so made-up kids cannot
+// multiply outbound requests; a fetch runs on its own context, independent
+// of the requests waiting for it.
 type jwksCache struct {
-	mu        sync.RWMutex
-	keys      map[string]*rsa.PublicKey
-	fetchedAt time.Time
-	ttl       time.Duration
-	jwksURL   string
+	jwksURL      string
+	client       *http.Client
+	now          func() time.Time
+	fetchTimeout time.Duration
+
+	mu          sync.Mutex
+	keys        map[string]*rsa.PublicKey
+	fetchedAt   time.Time // start of the last successful fetch; zero if none yet
+	lastAttempt time.Time // start of the last fetch attempt; zero if none yet
+	inflight    *jwksFetch
+	failing     bool      // the last completed attempt failed
+	lastFailure time.Time // start of the last failed attempt
+}
+
+// jwksFetch is one in-flight fetch shared by every request waiting for it.
+type jwksFetch struct {
+	start time.Time
+	done  chan struct{}
+	err   error // set before done is closed
 }
 
 type jwksResponse struct {
@@ -63,51 +127,187 @@ type jwkKey struct {
 }
 
 func newJWKSCache(domain string) *jwksCache {
+	return newJWKSCacheURL(fmt.Sprintf("https://%s/.well-known/jwks.json", domain))
+}
+
+func newJWKSCacheURL(jwksURL string) *jwksCache {
 	return &jwksCache{
-		keys:    make(map[string]*rsa.PublicKey),
-		ttl:     1 * time.Hour,
-		jwksURL: fmt.Sprintf("https://%s/.well-known/jwks.json", domain),
+		jwksURL:      jwksURL,
+		client:       &http.Client{},
+		now:          time.Now,
+		fetchTimeout: jwksFetchTimeout,
+		keys:         make(map[string]*rsa.PublicKey),
 	}
 }
 
-func (c *jwksCache) getKey(kid string) (*rsa.PublicKey, error) {
-	c.mu.RLock()
-	if time.Since(c.fetchedAt) < c.ttl {
-		if key, ok := c.keys[kid]; ok {
-			c.mu.RUnlock()
+// getKey returns the public key for kid. Errors are errJWKSUnknownKey (the
+// token cannot be valid), errJWKSUnavailable (try again later) or the
+// context's error when ctx ends while waiting for a fetch.
+func (c *jwksCache) getKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
+	c.mu.Lock()
+	now := c.now()
+	age := now.Sub(c.fetchedAt)
+	if key, ok := c.usableLocked(kid, now); ok {
+		switch {
+		case age < jwksTTL:
+			c.mu.Unlock()
+			return key, nil
+		case age < jwksMaxAge || (c.failing && now.Sub(c.lastFailure) < jwksMaxAge):
+			// Refresh in the background (no-op if in flight or rate
+			// limited). After a recent failed attempt, keep serving without
+			// waiting: during an outage with traffic, each call here starts
+			// an attempt once the interval has passed, so lastFailure stays
+			// recent and the outage adds no latency after the first failure.
+			// lastFailure, not lastAttempt: an attempt still in flight must
+			// not count, or requests arriving while a quiet server's waiting
+			// fetch runs would be served from the old keys.
+			// A failure alone does not extend the keys' use indefinitely: on
+			// a quiet server the next request after jwksMaxAge waits for a
+			// fresh fetch.
+			c.startFetchLocked(now)
+			c.mu.Unlock()
 			return key, nil
 		}
+		// Too old to use without checking: wait for a fetch below. The
+		// limiter cannot be closed here: an attempt in the last interval
+		// either succeeded (age would be small), failed (c.failing with a
+		// recent lastFailure, handled above) or is still in flight (joined
+		// below).
 	}
-	c.mu.RUnlock()
 
-	if err := c.refresh(); err != nil {
-		return nil, err
+	f := c.startFetchLocked(now)
+	if f == nil {
+		// Rate limited, nothing in flight.
+		defer c.mu.Unlock()
+		if !c.failing && !c.fetchedAt.IsZero() && age < jwksTTL {
+			// The last attempt, less than jwksMinRefreshInterval ago,
+			// succeeded without this kid. Answer 401 rather than 503: with
+			// 503 an attacker taking every fetch slot with made-up kids would
+			// keep a user whose key was removed from ever being told to sign
+			// in again. The cost is a kid Auth0 starts using within seconds
+			// of our last fetch without having published it before: such a
+			// token gets 401 until the next interval. This assumes (not
+			// verified here) that Auth0 publishes the next signing key in the
+			// JWKS before signing with it, so that case does not happen in
+			// practice.
+			return nil, errJWKSUnknownKey
+		}
+		return nil, errJWKSUnavailable
+	}
+	c.mu.Unlock()
+
+	select {
+	case <-f.done:
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	key, ok := c.keys[kid]
-	if !ok {
-		return nil, fmt.Errorf("key %q not found in JWKS", kid)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if key, ok := c.usableLocked(kid, c.now()); ok {
+		return key, nil // fresh keys, or the stale ones after a failed fetch
 	}
-	return key, nil
+	if f.err != nil {
+		return nil, errJWKSUnavailable
+	}
+	return nil, errJWKSUnknownKey
 }
 
-func (c *jwksCache) refresh() error {
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Get(c.jwksURL)
+// retryAfter is how long until the next fetch may start, at least 1s.
+func (c *jwksCache) retryAfter() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	d := jwksMinRefreshInterval - c.now().Sub(c.lastAttempt)
+	if d < time.Second {
+		d = time.Second
+	}
+	return d
+}
+
+func (c *jwksCache) usableLocked(kid string, now time.Time) (*rsa.PublicKey, bool) {
+	key, ok := c.keys[kid]
+	if !ok || now.Sub(c.fetchedAt) >= jwksMaxStale {
+		return nil, false
+	}
+	return key, true
+}
+
+// startFetchLocked returns the in-flight fetch, starts a new one, or returns
+// nil when the last attempt started less than jwksMinRefreshInterval ago.
+func (c *jwksCache) startFetchLocked(now time.Time) *jwksFetch {
+	if c.inflight != nil {
+		return c.inflight
+	}
+	if !c.lastAttempt.IsZero() && now.Sub(c.lastAttempt) < jwksMinRefreshInterval {
+		return nil
+	}
+	c.lastAttempt = now
+	f := &jwksFetch{start: now, done: make(chan struct{})}
+	c.inflight = f
+	go c.runFetch(f)
+	return f
+}
+
+// runFetch fetches the key set with its own timeout (jwksFetchTimeout,
+// covering connect, headers and body), independent of the
+// request that triggered it (other requests may be waiting for it). On
+// failure the previous keys are kept.
+func (c *jwksCache) runFetch(f *jwksFetch) {
+	ctx, cancel := context.WithTimeout(context.Background(), c.fetchTimeout)
+	defer cancel()
+	keys, err := c.fetch(ctx)
+
+	c.mu.Lock()
+	if err == nil {
+		c.keys = keys
+		// The start, not the end: the answer may reflect Auth0's state as of
+		// the request, so ages (and the removal bound) count from there.
+		c.fetchedAt = f.start
+		if c.failing {
+			slog.Info("JWKS fetch succeeded again", "keys", len(keys))
+		}
+		c.failing = false
+	} else {
+		// At most one line per jwksMinRefreshInterval.
+		args := []any{"error", err}
+		if !c.fetchedAt.IsZero() {
+			args = append(args, "keys_age", c.now().Sub(c.fetchedAt).Round(time.Second))
+		}
+		slog.Warn("JWKS fetch failed; keeping previous keys", args...)
+		c.failing = true
+		c.lastFailure = f.start
+	}
+	f.err = err
+	c.inflight = nil
+	c.mu.Unlock()
+	close(f.done)
+}
+
+func (c *jwksCache) fetch(ctx context.Context) (map[string]*rsa.PublicKey, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.jwksURL, nil)
 	if err != nil {
-		return fmt.Errorf("fetch JWKS: %w", err)
+		return nil, fmt.Errorf("fetch JWKS: %w", err)
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetch JWKS: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("JWKS returned status %d", resp.StatusCode)
+		return nil, fmt.Errorf("JWKS returned status %d", resp.StatusCode)
 	}
 
+	body, err := io.ReadAll(io.LimitReader(resp.Body, jwksMaxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read JWKS: %w", err)
+	}
+	if len(body) > jwksMaxBytes {
+		return nil, fmt.Errorf("JWKS larger than %d bytes", jwksMaxBytes)
+	}
 	var jwks jwksResponse
-	if err := json.NewDecoder(resp.Body).Decode(&jwks); err != nil {
-		return fmt.Errorf("decode JWKS: %w", err)
+	if err := json.Unmarshal(body, &jwks); err != nil {
+		return nil, fmt.Errorf("decode JWKS: %w", err)
 	}
 
 	keys := make(map[string]*rsa.PublicKey)
@@ -122,13 +322,12 @@ func (c *jwksCache) refresh() error {
 		}
 		keys[k.Kid] = pub
 	}
-
-	c.mu.Lock()
-	c.keys = keys
-	c.fetchedAt = time.Now()
-	c.mu.Unlock()
-
-	return nil
+	// Auth0 always publishes at least one signing key; an empty set is a
+	// broken answer and must not wipe the keys we have.
+	if len(keys) == 0 {
+		return nil, errors.New("JWKS contains no usable RSA signing keys")
+	}
+	return keys, nil
 }
 
 func parseRSAPublicKey(nStr, eStr string) (*rsa.PublicKey, error) {
@@ -139,6 +338,10 @@ func parseRSAPublicKey(nStr, eStr string) (*rsa.PublicKey, error) {
 	eBytes, err := base64.RawURLEncoding.DecodeString(eStr)
 	if err != nil {
 		return nil, fmt.Errorf("decode e: %w", err)
+	}
+
+	if len(eBytes) == 0 || len(eBytes) > 4 {
+		return nil, fmt.Errorf("invalid exponent length %d", len(eBytes))
 	}
 
 	n := new(big.Int).SetBytes(nBytes)
@@ -208,14 +411,20 @@ func APIKeyOnlyMiddleware(akValidator APIKeyValidator) func(http.Handler) http.H
 
 // Auth0Middleware validates Auth0-issued RS256 JWT tokens or API keys,
 // auto-provisions local users, and injects the user ID into the request context.
+//
+// Signing keys come from the tenant's JWKS (see jwksCache). When they cannot
+// be obtained the answer is 503 with Retry-After, not 401: the token may be
+// valid, and clients treat 401 as "session expired". API keys never touch the
+// JWKS.
 func Auth0Middleware(domain, audience string, provisioner UserProvisioner, apiKeyValidator ...APIKeyValidator) func(http.Handler) http.Handler {
-	cache := newJWKSCache(domain)
-	issuer := fmt.Sprintf("https://%s/", domain)
-
 	var akValidator APIKeyValidator
 	if len(apiKeyValidator) > 0 {
 		akValidator = apiKeyValidator[0]
 	}
+	return auth0Middleware(newJWKSCache(domain), fmt.Sprintf("https://%s/", domain), audience, provisioner, akValidator)
+}
+
+func auth0Middleware(cache *jwksCache, issuer, audience string, provisioner UserProvisioner, akValidator APIKeyValidator) func(http.Handler) http.Handler {
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -297,9 +506,16 @@ func Auth0Middleware(domain, audience string, provisioner UserProvisioner, apiKe
 			}
 
 			// Verify RS256 signature.
-			pubKey, err := cache.getKey(hdr.Kid)
-			if err != nil {
+			pubKey, err := cache.getKey(r.Context(), hdr.Kid)
+			if errors.Is(err, errJWKSUnknownKey) {
 				respondError(w, http.StatusUnauthorized, "unable to verify token signature")
+				return
+			}
+			if err != nil {
+				// Keys unavailable, or the client went away while waiting.
+				secs := int((cache.retryAfter() + time.Second - 1) / time.Second)
+				w.Header().Set("Retry-After", strconv.Itoa(secs))
+				respondError(w, http.StatusServiceUnavailable, "unable to verify token signature right now, try again later")
 				return
 			}
 

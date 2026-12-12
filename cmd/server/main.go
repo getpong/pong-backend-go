@@ -34,8 +34,9 @@ const (
 	// of the response, so it must exceed the slowest handler. That is the
 	// alert contact "test" button, which delivers synchronously: up to 15s
 	// for email (alerter smtpSendTimeout) or 10s for webhook/Slack
-	// (httpSendTimeout), possibly after a 10s Auth0 JWKS refresh in the auth
-	// middleware and SQLite busy waits (5s each). Verification emails are
+	// (httpSendTimeout), possibly after waiting up to 5s for an Auth0 JWKS
+	// fetch in the auth middleware (api jwksFetchTimeout) and SQLite busy
+	// waits (5s each). Verification emails are
 	// sent in the background, "check now" only queues, and nothing streams
 	// or long-polls. A handler that overruns keeps running, but its response
 	// cannot be written: the client sees the connection closed without a
