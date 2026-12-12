@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/getpong/pong-backend-go/internal/model"
+	"github.com/getpong/pong-backend-go/internal/netguard"
 	"github.com/getpong/pong-backend-go/internal/store"
 )
 
@@ -68,10 +69,11 @@ const saturationWarnEvery = 30 * time.Second
 const maxDispatchMargin = 100 * time.Millisecond
 
 // NewScheduler creates a new Scheduler. It accepts an HTTP checker (used for
-// "http" and "keyword" monitor types) and creates SSL and heartbeat checkers
-// internally. For backwards compatibility, if only an HTTP checker is needed
-// callers may pass it as the checker argument.
-func NewScheduler(s store.CheckerStore, checker Checker, alertCh chan model.StateChangeEvent, workerCount int, tickSeconds int) *Scheduler {
+// "http" and "keyword" monitor types) and creates the SSL, heartbeat, port
+// and DNS checkers internally; their outbound connections are checked by
+// guard (nil is strict). The HTTP checker should be built on the same guard
+// (NewHTTPChecker).
+func NewScheduler(s store.CheckerStore, guard *netguard.Guard, checker Checker, alertCh chan model.StateChangeEvent, workerCount int, tickSeconds int) *Scheduler {
 	if workerCount < 1 {
 		workerCount = 1
 	}
@@ -83,10 +85,10 @@ func NewScheduler(s store.CheckerStore, checker Checker, alertCh chan model.Stat
 	return &Scheduler{
 		store:            s,
 		httpChecker:      checker,
-		sslChecker:       &SSLChecker{},
+		sslChecker:       &SSLChecker{Guard: guard},
 		heartbeatChecker: &HeartbeatChecker{},
-		portChecker:      &PortChecker{},
-		dnsChecker:       &DNSChecker{},
+		portChecker:      &PortChecker{Guard: guard},
+		dnsChecker:       &DNSChecker{Guard: guard},
 		alertCh:          alertCh,
 		workerCount:      workerCount,
 		tickInterval:     tickInterval,

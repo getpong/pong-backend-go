@@ -14,20 +14,43 @@ import (
 	"github.com/getpong/pong-backend-go/internal/alerter"
 	"github.com/getpong/pong-backend-go/internal/config"
 	"github.com/getpong/pong-backend-go/internal/model"
+	"github.com/getpong/pong-backend-go/internal/netguard"
 	"github.com/getpong/pong-backend-go/internal/store"
 )
 
 // AlertHandler handles alert contact CRUD endpoints.
 type AlertHandler struct {
-	store       store.APIStore
-	cfg         *config.Config
+	store        store.APIStore
+	cfg          *config.Config
 	verifiedTmpl *template.Template
+	// sender delivers test webhook/Slack alerts under the same destination
+	// policy and tenant DNS resolvers as the alerter (cfg.Guard).
+	sender *alerter.HTTPSender
 }
 
 // NewAlertHandler creates a new AlertHandler.
 func NewAlertHandler(s store.APIStore, cfg *config.Config) *AlertHandler {
 	tmpl := template.Must(template.ParseFiles("templates/verified.html"))
-	return &AlertHandler{store: s, cfg: cfg, verifiedTmpl: tmpl}
+	sender := alerter.NewHTTPSender(cfg.Guard())
+	return &AlertHandler{store: s, cfg: cfg, verifiedTmpl: tmpl, sender: sender}
+}
+
+// validateContactURL checks the value of a slack or webhook contact: an
+// absolute http or https URL and, when private targets are not allowed, not a
+// literal non-public IP, localhost or another internal-only name. This is
+// early feedback only; deliveries are checked at connection time.
+func (h *AlertHandler) validateContactURL(contactType, value string) error {
+	if contactType != "slack" && contactType != "webhook" {
+		return nil
+	}
+	u, err := parseHTTPURL(value)
+	if err != nil {
+		return fmt.Errorf("value %v for %s contacts", err, contactType)
+	}
+	if h.cfg.Guard().CheckHost(u.Hostname()) != nil {
+		return fmt.Errorf("%s URL not allowed: %s", contactType, targetNotAllowedMsg)
+	}
+	return nil
 }
 
 type createAlertContactRequest struct {
@@ -77,6 +100,10 @@ func (h *AlertHandler) CreateContact(w http.ResponseWriter, r *http.Request) {
 	}
 	if !validAlertTypes[req.Type] {
 		respondError(w, http.StatusBadRequest, "type must be email, slack, or webhook")
+		return
+	}
+	if err := h.validateContactURL(req.Type, req.Value); err != nil {
+		respondError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -153,6 +180,13 @@ func (h *AlertHandler) UpdateContact(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Name != nil {
 		existing.Name = *req.Name
+	}
+	// Only validated when changed, so a legacy contact can still be renamed.
+	if existing.Type != oldType || existing.Value != oldValue {
+		if err := h.validateContactURL(existing.Type, existing.Value); err != nil {
+			respondError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 
 	// Determine verification state.
@@ -247,16 +281,24 @@ func (h *AlertHandler) TestContact(w http.ResponseWriter, r *http.Request) {
 	case "email":
 		sendErr = alerter.SendEmail(h.cfg, contact.Value, testEvent)
 	case "slack":
-		sendErr = alerter.SendSlack(r.Context(), contact.Value, testEvent)
+		sendErr = h.sender.SendSlack(r.Context(), contact.Value, testEvent)
 	case "webhook":
-		sendErr = alerter.SendWebhook(r.Context(), contact.Value, testEvent)
+		sendErr = h.sender.SendWebhook(r.Context(), contact.Value, testEvent)
 	default:
 		respondError(w, http.StatusBadRequest, "unsupported contact type")
 		return
 	}
 
 	if sendErr != nil {
-		respondError(w, http.StatusBadGateway, "test alert failed: "+sendErr.Error())
+		msg := sendErr.Error()
+		if contact.Type != "email" {
+			// No resolved addresses or dial details; a refused destination
+			// and (strict policy) a missing or internal-only host name are
+			// fixed messages, so the response does not reveal which names
+			// exist in the server's DNS.
+			msg = netguard.DescribeError(sendErr)
+		}
+		respondError(w, http.StatusBadGateway, "test alert failed: "+msg)
 		return
 	}
 

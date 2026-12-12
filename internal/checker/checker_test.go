@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/getpong/pong-backend-go/internal/model"
+	"github.com/getpong/pong-backend-go/internal/netguard"
 )
 
 // silentUDP returns the address of a local UDP socket that never replies.
@@ -25,7 +26,7 @@ func TestPortCheckerUDPBoundedByTimeout(t *testing.T) {
 	m := model.Monitor{ID: 1, Type: "port", Protocol: "udp", Target: addr, TimeoutSecs: 1}
 
 	start := time.Now()
-	res := (&PortChecker{}).Check(context.Background(), m)
+	res := (&PortChecker{Guard: netguard.Permissive()}).Check(context.Background(), m)
 	took := time.Since(start)
 
 	// No reply and no ICMP rejection: classified as up (unchanged).
@@ -45,7 +46,7 @@ func TestPortCheckerUDPHonoursCancellation(t *testing.T) {
 	time.AfterFunc(100*time.Millisecond, cancel)
 
 	start := time.Now()
-	(&PortChecker{}).Check(ctx, m)
+	(&PortChecker{Guard: netguard.Permissive()}).Check(ctx, m)
 	if took := time.Since(start); took > 2*time.Second {
 		t.Fatalf("check took %v after cancellation, want it to return promptly", took)
 	}

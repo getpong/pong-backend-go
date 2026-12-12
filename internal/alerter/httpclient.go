@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"time"
+
+	"github.com/getpong/pong-backend-go/internal/model"
+	"github.com/getpong/pong-backend-go/internal/netguard"
 )
 
 // Send timeouts. They are variables (not constants) so tests can shorten them.
@@ -28,25 +30,52 @@ const (
 	maxResponseDrain = 64 << 10
 )
 
-// httpClient is the single HTTP client used for all outbound webhook and Slack
-// deliveries. Keep all outbound alert HTTP traffic going through it so the
-// dialer (e.g. one that refuses private addresses) can be swapped in one place.
-var httpClient = newHTTPClient()
+// HTTPSender delivers webhook and Slack alerts. All outbound alert HTTP
+// traffic goes through its single client, whose dials are checked by a
+// netguard.Guard, so the destination policy applies to every delivery and
+// every redirect hop.
+type HTTPSender struct {
+	client *http.Client
+}
+
+// NewHTTPSender returns a sender whose connections are checked by guard (nil
+// is strict).
+func NewHTTPSender(guard *netguard.Guard) *HTTPSender {
+	return &HTTPSender{client: newHTTPClient(guard)}
+}
+
+// SendWebhook POSTs the event as JSON to url. The delivery is bounded by
+// httpSendTimeout regardless of ctx. A refused destination yields an error
+// for which netguard.IsRefused is true (netguard.DescribeError gives the
+// tenant-safe text).
+func (s *HTTPSender) SendWebhook(ctx context.Context, url string, event model.StateChangeEvent) error {
+	return sendWebhook(ctx, s, url, event)
+}
+
+// SendSlack posts a formatted alert message to a Slack incoming webhook URL.
+// The delivery is bounded by httpSendTimeout regardless of ctx. A refused
+// destination yields an error for which netguard.IsRefused is true.
+func (s *HTTPSender) SendSlack(ctx context.Context, webhookURL string, event model.StateChangeEvent) error {
+	return sendSlack(ctx, s, webhookURL, event)
+}
 
 // newHTTPClient builds the outbound alert HTTP client. Every phase has its own
 // bound and the client has an overall timeout as a backstop; callers also
 // apply a per-send context deadline.
 //
-// Proxy is intentionally not taken from the environment: deliveries go
-// directly from this dialer so a future address filter cannot be bypassed.
-func newHTTPClient() *http.Client {
-	dialer := &net.Dialer{
-		Timeout:   5 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
+// Proxy is intentionally never taken from the environment, whatever the
+// guard's policy: a proxy would make the guarded dial go to the proxy rather
+// than to the webhook's address. Idle connections are keyed by scheme, host
+// and port (and Go's HTTP/2 client does not coalesce across hosts), so a
+// pooled connection is only reused for the destination checked when it was
+// dialled. Dials use guard.DialFunc: with a strict guard, host names are
+// resolved fully qualified (through the pinned tenant resolvers when
+// configured), and a missing name and a name resolving only to refused
+// addresses give the same error.
+func newHTTPClient(guard *netguard.Guard) *http.Client {
 	transport := &http.Transport{
-		Proxy:                  nil, // no ProxyFromEnvironment on purpose: a proxy would bypass the private-address-blocking dialer planned here
-		DialContext:            dialer.DialContext,
+		Proxy:                  nil, // no ProxyFromEnvironment on purpose, see above
+		DialContext:            guard.DialFunc(5 * time.Second),
 		ForceAttemptHTTP2:      true,
 		TLSHandshakeTimeout:    5 * time.Second,
 		ResponseHeaderTimeout:  10 * time.Second,
@@ -68,10 +97,10 @@ func newHTTPClient() *http.Client {
 	}
 }
 
-// postJSON POSTs body to url using the shared client with a per-send timeout.
-// It returns the response status code. The response body is drained up to
-// maxResponseDrain bytes and closed.
-func postJSON(ctx context.Context, url string, body []byte, header http.Header) (int, error) {
+// postJSON POSTs body to url using the sender's client with a per-send
+// timeout. It returns the response status code. The response body is drained
+// up to maxResponseDrain bytes and closed.
+func (s *HTTPSender) postJSON(ctx context.Context, url string, body []byte, header http.Header) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, httpSendTimeout)
 	defer cancel()
 
@@ -83,7 +112,7 @@ func postJSON(ctx context.Context, url string, body []byte, header http.Header) 
 		req.Header[k] = v
 	}
 
-	resp, err := httpClient.Do(req)
+	resp, err := s.client.Do(req)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return 0, fmt.Errorf("timed out after %s: %w", httpSendTimeout, err)

@@ -18,9 +18,9 @@ type webhookPayload struct {
 	CheckedAt     string `json:"checked_at"`
 }
 
-// SendWebhook sends a JSON POST request to the given URL with event details.
+// sendWebhook sends a JSON POST request to the given URL with event details.
 // The delivery is bounded by httpSendTimeout regardless of ctx.
-func SendWebhook(ctx context.Context, url string, event model.StateChangeEvent) error {
+func sendWebhook(ctx context.Context, s *HTTPSender, url string, event model.StateChangeEvent) error {
 	payload := webhookPayload{
 		MonitorName:   event.Monitor.Name,
 		MonitorTarget: event.Monitor.Target,
@@ -39,7 +39,7 @@ func SendWebhook(ctx context.Context, url string, event model.StateChangeEvent) 
 	header.Set("Content-Type", "application/json")
 	header.Set("User-Agent", "pong-backend-go/1.0")
 
-	status, err := postJSON(ctx, url, body, header)
+	status, err := s.postJSON(ctx, url, body, header)
 	if err != nil {
 		return fmt.Errorf("send webhook: %w", err)
 	}

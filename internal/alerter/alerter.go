@@ -26,8 +26,9 @@ const (
 	// for a free slot. Beyond that, new deliveries of that tenant are dropped.
 	defaultTenantBacklog = 100
 
-	// defaultLaneBacklog bounds how many deliveries may wait for one contact
-	// of a tenant, so a hanging contact cannot fill the whole tenant backlog
+	// defaultLaneBacklog bounds how many deliveries may be queued for one
+	// contact of a tenant (one more, already dequeued, may be waiting for a
+	// send slot), so a hanging contact cannot fill the whole tenant backlog
 	// and cause drops for the tenant's healthy contacts.
 	defaultLaneBacklog = 16
 
@@ -90,6 +91,7 @@ type Alerter struct {
 	store   store.AlerterStore
 	alertCh chan model.StateChangeEvent
 	cfg     *config.Config
+	sender  *HTTPSender // webhook and Slack deliveries
 	done    chan struct{}
 
 	// Limits; fields rather than constants so tests can shrink them before Start.
@@ -111,12 +113,18 @@ type Alerter struct {
 	untrackedDropWarn time.Time
 }
 
-// NewAlerter creates a new Alerter.
-func NewAlerter(s store.AlerterStore, alertCh chan model.StateChangeEvent, cfg *config.Config) *Alerter {
+// NewAlerter creates a new Alerter. Webhook and Slack alerts are delivered
+// through sender, whose guard decides which destinations are allowed; a nil
+// sender gets a strict guard.
+func NewAlerter(s store.AlerterStore, alertCh chan model.StateChangeEvent, cfg *config.Config, sender *HTTPSender) *Alerter {
+	if sender == nil {
+		sender = NewHTTPSender(nil)
+	}
 	return &Alerter{
 		store:         s,
 		alertCh:       alertCh,
 		cfg:           cfg,
+		sender:        sender,
 		done:          make(chan struct{}),
 		maxPerTenant:  defaultMaxSendsPerTenant,
 		laneBacklog:   defaultLaneBacklog,
@@ -231,7 +239,7 @@ func (a *Alerter) enqueue(ctx context.Context, d delivery) {
 		// "down": it gets down, then down with old_status "up"). Consumers
 		// must treat each alert as the monitor's current state, not as one
 		// link of a transition chain; the last state delivered is always the
-		// latest.
+		// latest, unless that event was dropped by a backlog cap.
 		for i := range l.queue {
 			if l.queue[i].event.Monitor.ID == d.event.Monitor.ID {
 				l.queue[i] = d
@@ -423,9 +431,9 @@ func (a *Alerter) deliver(ctx context.Context, event model.StateChangeEvent, con
 	case "email":
 		sendErr = sendEmail(ctx, a.cfg, contact.Value, event)
 	case "slack":
-		sendErr = SendSlack(ctx, contact.Value, event)
+		sendErr = a.sender.SendSlack(ctx, contact.Value, event)
 	case "webhook":
-		sendErr = SendWebhook(ctx, contact.Value, event)
+		sendErr = a.sender.SendWebhook(ctx, contact.Value, event)
 	}
 
 	if sendErr != nil && ctx.Err() != nil {

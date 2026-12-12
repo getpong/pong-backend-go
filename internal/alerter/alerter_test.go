@@ -15,7 +15,14 @@ import (
 
 	"github.com/getpong/pong-backend-go/internal/config"
 	"github.com/getpong/pong-backend-go/internal/model"
+	"github.com/getpong/pong-backend-go/internal/netguard"
 )
+
+// permissiveSender delivers to any address, including the tests' 127.0.0.1
+// servers.
+func permissiveSender() *HTTPSender {
+	return NewHTTPSender(netguard.Permissive())
+}
 
 // fakeStore implements store.AlerterStore in memory.
 type fakeStore struct {
@@ -89,7 +96,7 @@ func TestSendWebhookHangingEndpointTimesOut(t *testing.T) {
 	srv, _ := hangingServer(t)
 
 	start := time.Now()
-	err := SendWebhook(context.Background(), srv.URL, testEvent(1))
+	err := permissiveSender().SendWebhook(context.Background(), srv.URL, testEvent(1))
 	elapsed := time.Since(start)
 
 	if err == nil {
@@ -105,7 +112,7 @@ func TestSendSlackHangingEndpointTimesOut(t *testing.T) {
 	srv, _ := hangingServer(t)
 
 	start := time.Now()
-	if err := SendSlack(context.Background(), srv.URL, testEvent(1)); err == nil {
+	if err := permissiveSender().SendSlack(context.Background(), srv.URL, testEvent(1)); err == nil {
 		t.Fatal("expected error from hanging slack endpoint, got nil")
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
@@ -121,7 +128,7 @@ func TestSendWebhookRedirectLoopIsCapped(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	if err := SendWebhook(context.Background(), srv.URL, testEvent(1)); err == nil {
+	if err := permissiveSender().SendWebhook(context.Background(), srv.URL, testEvent(1)); err == nil {
 		t.Fatal("expected error for redirect loop")
 	}
 	if n := hits.Load(); n > maxRedirects+1 {
@@ -145,7 +152,7 @@ func TestHangingContactDoesNotBlockOtherMonitors(t *testing.T) {
 		2: {{ID: 20, Type: "webhook", Value: good.URL}},
 	}}
 	ch := make(chan model.StateChangeEvent, 10)
-	a := NewAlerter(fs, ch, &config.Config{})
+	a := NewAlerter(fs, ch, &config.Config{}, permissiveSender())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go a.Start(ctx)
@@ -186,7 +193,7 @@ func TestShutdownWhileSendHanging(t *testing.T) {
 		1: {{ID: 10, Type: "webhook", Value: hang.URL}},
 	}}
 	ch := make(chan model.StateChangeEvent, 10)
-	a := NewAlerter(fs, ch, &config.Config{})
+	a := NewAlerter(fs, ch, &config.Config{}, permissiveSender())
 	ctx, cancel := context.WithCancel(context.Background())
 	go a.Start(ctx)
 
@@ -222,7 +229,7 @@ func TestPerTenantConcurrencyIsBounded(t *testing.T) {
 	}
 	fs := &fakeStore{contacts: map[int64][]model.AlertContact{1: contacts}}
 	ch := make(chan model.StateChangeEvent, 1)
-	a := NewAlerter(fs, ch, &config.Config{})
+	a := NewAlerter(fs, ch, &config.Config{}, permissiveSender())
 	ctx, cancel := context.WithCancel(context.Background())
 	go a.Start(ctx)
 
@@ -476,7 +483,7 @@ func TestSlowTenantDoesNotStarveOtherTenants(t *testing.T) {
 	}
 	fs := &fakeStore{contacts: contacts}
 	ch := make(chan model.StateChangeEvent) // unbuffered: every send needs the consume loop
-	a := NewAlerter(fs, ch, &config.Config{})
+	a := NewAlerter(fs, ch, &config.Config{}, permissiveSender())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go a.Start(ctx)
@@ -537,7 +544,7 @@ func TestPerContactOrderingPreserved(t *testing.T) {
 		2: {{ID: 10, Type: "webhook", Value: srv.URL}},
 	}}
 	ch := make(chan model.StateChangeEvent, 10)
-	a := NewAlerter(fs, ch, &config.Config{})
+	a := NewAlerter(fs, ch, &config.Config{}, permissiveSender())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go a.Start(ctx)
@@ -587,13 +594,17 @@ func TestTenantBacklogBoundedAndOverflowDropped(t *testing.T) {
 	}
 	fs := &fakeStore{contacts: contacts}
 	ch := make(chan model.StateChangeEvent) // unbuffered
-	a := NewAlerter(fs, ch, &config.Config{})
+	a := NewAlerter(fs, ch, &config.Config{}, permissiveSender())
 	a.tenantBacklog = 5
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go a.Start(ctx)
 
-	for i := 0; i < events; i++ {
+	// Wait for the first delivery to be in flight before queueing the rest,
+	// so the counts below do not depend on when the worker dequeues it.
+	sendWithin(t, ch, testEventFor(7, 1), time.Second)
+	eventually(t, "the first send to start", func() bool { return len(hangStarted) == 1 })
+	for i := 1; i < events; i++ {
 		sendWithin(t, ch, testEventFor(7, int64(1+i)), time.Second)
 	}
 	// One in flight, 5 queued, the rest dropped.
@@ -604,7 +615,6 @@ func TestTenantBacklogBoundedAndOverflowDropped(t *testing.T) {
 	if p := a.tenantPending(7); p != 5 {
 		t.Fatalf("tenant backlog = %d, want 5", p)
 	}
-	eventually(t, "the first send to start", func() bool { return len(hangStarted) == 1 })
 	time.Sleep(50 * time.Millisecond)
 	if n := len(hangStarted); n != 1 {
 		t.Fatalf("%d sends started for a single contact, want 1", n)
@@ -640,7 +650,7 @@ func TestGlobalBacklogBounded(t *testing.T) {
 	}
 	fs := &fakeStore{contacts: contacts}
 	ch := make(chan model.StateChangeEvent)
-	a := NewAlerter(fs, ch, &config.Config{})
+	a := NewAlerter(fs, ch, &config.Config{}, permissiveSender())
 	a.totalBacklog = 3
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -688,7 +698,7 @@ func TestTenantStateReleasedWhenIdle(t *testing.T) {
 	}
 	fs := &fakeStore{contacts: contacts}
 	ch := make(chan model.StateChangeEvent, users)
-	a := NewAlerter(fs, ch, &config.Config{})
+	a := NewAlerter(fs, ch, &config.Config{}, permissiveSender())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go a.Start(ctx)
@@ -721,7 +731,7 @@ func TestNoDeliveriesStartAfterCancel(t *testing.T) {
 	fs := &fakeStore{contacts: map[int64][]model.AlertContact{
 		1: {{ID: 10, Type: "webhook", Value: srv.URL}},
 	}}
-	a := NewAlerter(fs, make(chan model.StateChangeEvent), &config.Config{})
+	a := NewAlerter(fs, make(chan model.StateChangeEvent), &config.Config{}, permissiveSender())
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	a.handleEvent(ctx, testEventFor(1, 1))
@@ -772,7 +782,7 @@ func TestPendingCountedUntilGlobalSlotAcquired(t *testing.T) {
 	}
 	fs := &fakeStore{contacts: contacts}
 	ch := make(chan model.StateChangeEvent) // unbuffered
-	a := NewAlerter(fs, ch, &config.Config{})
+	a := NewAlerter(fs, ch, &config.Config{}, permissiveSender())
 	a.sem = make(chan struct{}, 2)
 	a.totalBacklog = 5
 	ctx, cancel := context.WithCancel(context.Background())
@@ -828,7 +838,7 @@ func TestShutdownWithDeliveriesParkedOnSemaphore(t *testing.T) {
 	}
 	fs := &fakeStore{contacts: map[int64][]model.AlertContact{1: cs, 2: cs}}
 	ch := make(chan model.StateChangeEvent)
-	a := NewAlerter(fs, ch, &config.Config{})
+	a := NewAlerter(fs, ch, &config.Config{}, permissiveSender())
 	a.sem = make(chan struct{}, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -875,7 +885,7 @@ func TestCoalescingDeliversLatestState(t *testing.T) {
 		1: {{ID: 10, Type: "webhook", Value: srv.URL}},
 	}}
 	ch := make(chan model.StateChangeEvent) // unbuffered
-	a := NewAlerter(fs, ch, &config.Config{})
+	a := NewAlerter(fs, ch, &config.Config{}, permissiveSender())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go a.Start(ctx)
@@ -944,7 +954,7 @@ func TestHangingContactDoesNotCauseDropsForSameTenantsHealthyContact(t *testing.
 	}
 	fs := &fakeStore{contacts: contacts}
 	ch := make(chan model.StateChangeEvent)
-	a := NewAlerter(fs, ch, &config.Config{})
+	a := NewAlerter(fs, ch, &config.Config{}, permissiveSender())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go a.Start(ctx)

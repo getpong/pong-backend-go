@@ -5,12 +5,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
 	"github.com/getpong/pong-backend-go/internal/config"
 	"github.com/getpong/pong-backend-go/internal/model"
+	"github.com/getpong/pong-backend-go/internal/netguard"
 	"github.com/getpong/pong-backend-go/internal/store"
 )
 
@@ -47,6 +50,93 @@ func validateMonitorTiming(monitorType string, intervalSecs, timeoutSecs int) er
 		return fmt.Errorf("timeout_secs (%d) must not exceed interval_secs (%d)", timeoutSecs, intervalSecs)
 	}
 	return nil
+}
+
+// parseHTTPURL parses raw as an absolute http or https URL with a host.
+func parseHTTPURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Opaque != "" || u.Hostname() == "" {
+		return nil, fmt.Errorf("must be an absolute http or https URL")
+	}
+	return u, nil
+}
+
+// targetNotAllowedMsg is returned when a target's host is refused by a strict
+// destination guard at request time.
+const targetNotAllowedMsg = "private, loopback, link-local and other non-public addresses are not allowed on this server"
+
+// targetHost returns the host a monitor of the given type connects to (or,
+// for dns, looks up), or "" if it cannot be determined; in that case the
+// check itself fails or is refused at connection time. It mirrors how each
+// checker reads the target: URL (http, keyword), host, host:port or URL
+// (ssl), host:port (port), name (dns).
+func targetHost(monitorType, target string) string {
+	switch monitorType {
+	case "http", "keyword":
+		if u, err := url.Parse(target); err == nil {
+			return u.Hostname()
+		}
+	case "ssl":
+		h := strings.TrimPrefix(strings.TrimPrefix(target, "https://"), "http://")
+		if i := strings.Index(h, "/"); i != -1 {
+			h = h[:i]
+		}
+		if host, _, err := net.SplitHostPort(h); err == nil {
+			return host
+		}
+		return h
+	case "port":
+		if host, _, err := net.SplitHostPort(target); err == nil {
+			return host
+		}
+	case "dns":
+		return target
+	}
+	return ""
+}
+
+// resolverHost returns the host part of a custom DNS resolver ("ip",
+// "ip:port", "[ipv6]:port" or a hostname).
+func resolverHost(resolver string) string {
+	if host, _, err := net.SplitHostPort(resolver); err == nil {
+		return host
+	}
+	return resolver
+}
+
+// validateMonitorTarget checks the target (and, for dns, the custom
+// resolver) of a monitor: http and keyword targets must be absolute http or
+// https URLs, and when guard is strict a target or resolver that is a literal
+// non-public IP, localhost or another internal-only name is refused. This is
+// early feedback only; the checkers enforce the policy at connection time.
+func validateMonitorTarget(guard *netguard.Guard, monitorType, target string, checkTarget bool, resolver string, checkResolver bool) error {
+	if checkTarget {
+		if monitorType == "http" || monitorType == "keyword" {
+			if _, err := parseHTTPURL(target); err != nil {
+				return fmt.Errorf("target %v", err)
+			}
+		}
+		h := targetHost(monitorType, target)
+		check := guard.CheckHost
+		if monitorType == "dns" {
+			// Single-label names (e.g. "com") are allowed for DNS monitors:
+			// the checker queries them fully qualified.
+			check = guard.CheckDNSName
+		}
+		if h != "" && check(h) != nil {
+			return fmt.Errorf("target not allowed: %s", targetNotAllowedMsg)
+		}
+	}
+	if checkResolver && resolver != "" && guard.CheckHost(resolverHost(resolver)) != nil {
+		return fmt.Errorf("dns_resolver not allowed: %s", targetNotAllowedMsg)
+	}
+	return nil
+}
+
+// guard returns the destination guard for request-time validation, from the
+// same configuration the checkers use.
+func (h *MonitorHandler) guard() *netguard.Guard {
+	return h.cfg.Guard()
 }
 
 var validDnsRecordTypes = map[string]bool{
@@ -154,6 +244,12 @@ func (h *MonitorHandler) Create(w http.ResponseWriter, r *http.Request) {
 	if req.Type != "heartbeat" && req.Target == "" {
 		respondError(w, http.StatusBadRequest, "target is required for this monitor type")
 		return
+	}
+	if req.Type != "heartbeat" {
+		if err := validateMonitorTarget(h.guard(), req.Type, req.Target, true, req.DnsResolver, req.Type == "dns"); err != nil {
+			respondError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 
 	intervalSecs := defaultIntervalSecs
@@ -369,6 +465,7 @@ func (h *MonitorHandler) Update(w http.ResponseWriter, r *http.Request) {
 	// Remember the stored timing so that it is only re-validated when the
 	// request actually changes it (see below).
 	storedType, storedInterval, storedTimeout := existing.Type, existing.IntervalSecs, existing.TimeoutSecs
+	storedTarget, storedResolver := existing.Target, existing.DnsResolver
 
 	if req.Name != nil {
 		existing.Name = *req.Name
@@ -527,6 +624,18 @@ func (h *MonitorHandler) Update(w http.ResponseWriter, r *http.Request) {
 	if existing.Type != "heartbeat" && existing.Target == "" {
 		respondError(w, http.StatusBadRequest, "target is required for this monitor type")
 		return
+	}
+	// Like timing below, the target and resolver are only validated when
+	// the request changes them (or the type), so a legacy row that would no
+	// longer pass can still be renamed, paused, etc. The checkers enforce the
+	// destination policy at connection time anyway.
+	if existing.Type != "heartbeat" {
+		targetChanged := existing.Type != storedType || existing.Target != storedTarget
+		resolverChanged := existing.Type == "dns" && (existing.Type != storedType || existing.DnsResolver != storedResolver)
+		if err := validateMonitorTarget(h.guard(), existing.Type, existing.Target, targetChanged, existing.DnsResolver, resolverChanged); err != nil {
+			respondError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	// When the request changes type, interval or timeout, validate the
 	// resulting values, not only the fields present in the request (e.g.

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/getpong/pong-backend-go/internal/model"
+	"github.com/getpong/pong-backend-go/internal/netguard"
 	"github.com/getpong/pong-backend-go/internal/store"
 )
 
@@ -181,7 +182,7 @@ func httpMonitors(n int) []model.Monitor {
 // newTestScheduler returns a scheduler with the given number of workers (not
 // started; queue size 2*workers) and dispatch window.
 func newTestScheduler(fs *fakeCheckerStore, c Checker, workers int, window time.Duration) *Scheduler {
-	s := NewScheduler(fs, c, make(chan model.StateChangeEvent, 10), workers, 1)
+	s := NewScheduler(fs, netguard.Strict(), c, make(chan model.StateChangeEvent, 10), workers, 1)
 	s.dispatchWindow = window
 	return s
 }
@@ -216,14 +217,14 @@ func tickWithin(t *testing.T, s *Scheduler, ctx context.Context, max time.Durati
 }
 
 func TestNewSchedulerDispatchWindow(t *testing.T) {
-	s := NewScheduler(newFakeStore(nil), staticChecker{"up"}, nil, 20, 1)
+	s := NewScheduler(newFakeStore(nil), netguard.Strict(), staticChecker{"up"}, nil, 20, 1)
 	if s.dispatchWindow != 900*time.Millisecond {
 		t.Errorf("1s tick: window = %v, want 900ms", s.dispatchWindow)
 	}
 	if cap(s.jobs) != 40 || cap(s.slots) != 40 {
 		t.Errorf("queue = %d, slots = %d, want 40", cap(s.jobs), cap(s.slots))
 	}
-	s = NewScheduler(newFakeStore(nil), staticChecker{"up"}, nil, 0, 5)
+	s = NewScheduler(newFakeStore(nil), netguard.Strict(), staticChecker{"up"}, nil, 0, 5)
 	if s.dispatchWindow != 4900*time.Millisecond {
 		t.Errorf("5s tick: window = %v, want 4.9s", s.dispatchWindow)
 	}

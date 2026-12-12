@@ -21,6 +21,7 @@ import (
 
 	"github.com/getpong/pong-backend-go/internal/checker"
 	"github.com/getpong/pong-backend-go/internal/model"
+	"github.com/getpong/pong-backend-go/internal/netguard"
 	"github.com/getpong/pong-backend-go/internal/store"
 )
 
@@ -111,8 +112,10 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), *duration)
 	defer cancel()
 
-	httpChecker := checker.NewHTTPChecker(nil)
-	sched := checker.NewScheduler(db, httpChecker, alertCh, *workers, 1)
+	// The echo server is local: allow private targets explicitly.
+	guard := netguard.Permissive()
+	httpChecker := checker.NewHTTPChecker(guard, nil)
+	sched := checker.NewScheduler(db, guard, httpChecker, alertCh, *workers, 1)
 
 	// Count check results by polling DB.
 	startCount := countResults(db)
