@@ -462,15 +462,19 @@ func TestSlowTenantDoesNotStarveOtherTenants(t *testing.T) {
 	}))
 	defer good.Close()
 
-	// User 1: three flapping monitors, each with the same 25 blackhole contacts.
+	// User 1: 40 failing monitors, each with the same 25 blackhole contacts
+	// (distinct monitors, so coalescing does not absorb the flood).
 	var bad []model.AlertContact
 	for i := 0; i < 25; i++ {
 		bad = append(bad, model.AlertContact{ID: int64(100 + i), Type: "webhook", Value: hang.URL})
 	}
-	fs := &fakeStore{contacts: map[int64][]model.AlertContact{
-		1: bad, 2: bad, 3: bad,
+	contacts := map[int64][]model.AlertContact{
 		50: {{ID: 900, Type: "webhook", Value: good.URL}}, // user 2
-	}}
+	}
+	for m := int64(1); m <= 40; m++ {
+		contacts[m] = bad
+	}
+	fs := &fakeStore{contacts: contacts}
 	ch := make(chan model.StateChangeEvent) // unbuffered: every send needs the consume loop
 	a := NewAlerter(fs, ch, &config.Config{})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -478,7 +482,7 @@ func TestSlowTenantDoesNotStarveOtherTenants(t *testing.T) {
 	go a.Start(ctx)
 
 	for i := 0; i < 40; i++ {
-		sendWithin(t, ch, testEventFor(1, int64(1+i%3)), time.Second)
+		sendWithin(t, ch, testEventFor(1, int64(1+i)), time.Second)
 	}
 	eventually(t, "user 1 to reach its concurrency limit", func() bool {
 		return len(hangStarted) == defaultMaxSendsPerTenant
@@ -526,8 +530,11 @@ func TestPerContactOrderingPreserved(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	// Same contact on two monitors: one lane. Events for different monitors
+	// are not coalesced and keep their order.
 	fs := &fakeStore{contacts: map[int64][]model.AlertContact{
 		1: {{ID: 10, Type: "webhook", Value: srv.URL}},
+		2: {{ID: 10, Type: "webhook", Value: srv.URL}},
 	}}
 	ch := make(chan model.StateChangeEvent, 10)
 	a := NewAlerter(fs, ch, &config.Config{})
@@ -538,7 +545,7 @@ func TestPerContactOrderingPreserved(t *testing.T) {
 	down := testEventFor(1, 1)
 	up := testEventFor(1, 1)
 	up.OldStatus, up.NewStatus = "down", "up"
-	downAgain := testEventFor(1, 1)
+	downAgain := testEventFor(1, 2)
 
 	ch <- down
 	if s := <-got; s != "down" {
@@ -572,9 +579,13 @@ func TestTenantBacklogBoundedAndOverflowDropped(t *testing.T) {
 	setTimeouts(t, 30*time.Second, 30*time.Second)
 	hang, hangStarted := hangingServer(t)
 
-	fs := &fakeStore{contacts: map[int64][]model.AlertContact{
-		1: {{ID: 10, Type: "webhook", Value: hang.URL}},
-	}}
+	const events = 30
+	// One contact on 30 monitors (distinct, so nothing is coalesced).
+	contacts := map[int64][]model.AlertContact{}
+	for m := int64(1); m <= events; m++ {
+		contacts[m] = []model.AlertContact{{ID: 10, Type: "webhook", Value: hang.URL}}
+	}
+	fs := &fakeStore{contacts: contacts}
 	ch := make(chan model.StateChangeEvent) // unbuffered
 	a := NewAlerter(fs, ch, &config.Config{})
 	a.tenantBacklog = 5
@@ -582,9 +593,8 @@ func TestTenantBacklogBoundedAndOverflowDropped(t *testing.T) {
 	defer cancel()
 	go a.Start(ctx)
 
-	const events = 30
 	for i := 0; i < events; i++ {
-		sendWithin(t, ch, testEventFor(7, 1), time.Second)
+		sendWithin(t, ch, testEventFor(7, int64(1+i)), time.Second)
 	}
 	// One in flight, 5 queued, the rest dropped.
 	eventually(t, "overflow to be dropped", func() bool {
@@ -620,9 +630,13 @@ func TestGlobalBacklogBounded(t *testing.T) {
 	setTimeouts(t, 30*time.Second, 30*time.Second)
 	hang, hangStarted := hangingServer(t)
 
+	// Tenant m has monitors m, m+100 and m+200, all alerting contact m
+	// (distinct monitors, so nothing is coalesced).
 	contacts := map[int64][]model.AlertContact{}
 	for m := int64(1); m <= 20; m++ {
-		contacts[m] = []model.AlertContact{{ID: m, Type: "webhook", Value: hang.URL}}
+		for _, id := range []int64{m, m + 100, m + 200} {
+			contacts[id] = []model.AlertContact{{ID: m, Type: "webhook", Value: hang.URL}}
+		}
 	}
 	fs := &fakeStore{contacts: contacts}
 	ch := make(chan model.StateChangeEvent)
@@ -642,7 +656,7 @@ func TestGlobalBacklogBounded(t *testing.T) {
 	}
 	for round := 0; round < 2; round++ {
 		for m := int64(1); m <= 20; m++ {
-			sendWithin(t, ch, testEventFor(m, m), time.Second)
+			sendWithin(t, ch, testEventFor(m, m+100*int64(round+1)), time.Second)
 		}
 	}
 	eventually(t, "global backlog to fill", func() bool {
@@ -670,6 +684,7 @@ func TestTenantStateReleasedWhenIdle(t *testing.T) {
 			{ID: u * 10, Type: "webhook", Value: srv.URL},
 			{ID: u*10 + 1, Type: "slack", Value: srv.URL}, // non-200 from slack is fine: still logged
 		}
+		contacts[u+1000] = contacts[u] // second monitor: not coalesced with the first
 	}
 	fs := &fakeStore{contacts: contacts}
 	ch := make(chan model.StateChangeEvent, users)
@@ -680,7 +695,7 @@ func TestTenantStateReleasedWhenIdle(t *testing.T) {
 
 	for u := int64(1); u <= users; u++ {
 		ch <- testEventFor(u, u)
-		ch <- testEventFor(u, u)
+		ch <- testEventFor(u, u+1000)
 	}
 	eventually(t, "all deliveries", func() bool { return fs.logCount() == users*4 })
 	eventually(t, "tenant state to be released", func() bool {
@@ -717,6 +732,236 @@ func TestNoDeliveriesStartAfterCancel(t *testing.T) {
 	if n := fs.logCount(); n != 0 {
 		t.Fatalf("%d alert log rows after cancel", n)
 	}
+}
+
+func (a *Alerter) waitingTotal() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	n := 0
+	for _, t := range a.tenants {
+		n += t.waiting
+	}
+	return n
+}
+
+// A delivery dequeued by a worker but parked on a saturated global semaphore
+// still counts toward the backlog caps, so the global cap is a true bound.
+func TestPendingCountedUntilGlobalSlotAcquired(t *testing.T) {
+	setTimeouts(t, 30*time.Second, 30*time.Second)
+
+	var hits atomic.Int32
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	var once sync.Once
+	releaseAll := func() { once.Do(func() { close(release) }) }
+	defer releaseAll()
+
+	// Users 1..3 each have one monitor alerting 4 contacts.
+	contacts := map[int64][]model.AlertContact{}
+	for u := int64(1); u <= 3; u++ {
+		for i := int64(0); i < 4; i++ {
+			contacts[u] = append(contacts[u], model.AlertContact{ID: u*10 + i, Type: "webhook", Value: srv.URL})
+		}
+	}
+	fs := &fakeStore{contacts: contacts}
+	ch := make(chan model.StateChangeEvent) // unbuffered
+	a := NewAlerter(fs, ch, &config.Config{})
+	a.sem = make(chan struct{}, 2)
+	a.totalBacklog = 5
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go a.Start(ctx)
+
+	// User 1: 2 deliveries take the 2 global slots and hang, 2 park on the
+	// semaphore and stay counted.
+	sendWithin(t, ch, testEventFor(1, 1), time.Second)
+	eventually(t, "both global slots taken", func() bool { return hits.Load() == 2 })
+	eventually(t, "user 1's other deliveries parked", func() bool { return a.waitingTotal() == 2 })
+	if _, total, _ := a.snapshot(); total != 2 {
+		t.Fatalf("totalPending = %d with 2 deliveries parked on the semaphore, want 2", total)
+	}
+
+	// User 2: 3 of 4 fit in the global backlog (2 + 3 = 5). User 3: all dropped.
+	sendWithin(t, ch, testEventFor(2, 2), time.Second)
+	sendWithin(t, ch, testEventFor(3, 3), time.Second)
+	eventually(t, "global backlog to fill", func() bool {
+		_, total, dropped := a.snapshot()
+		return total == 5 && dropped == 5
+	})
+	eventually(t, "user 2's deliveries parked", func() bool { return a.waitingTotal() == 5 })
+	time.Sleep(50 * time.Millisecond)
+	if n := hits.Load(); n != 2 {
+		t.Fatalf("%d sends in flight, global limit is 2", n)
+	}
+	if _, total, dropped := a.snapshot(); total != 5 || dropped != 5 {
+		t.Fatalf("totalPending = %d, dropped = %d; want 5, 5", total, dropped)
+	}
+
+	releaseAll()
+	eventually(t, "the 7 accepted deliveries", func() bool { return fs.logCount() == 7 })
+	eventually(t, "counters back to zero", func() bool {
+		tenants, total, _ := a.snapshot()
+		return tenants == 0 && total == 0 && a.waitingTotal() == 0
+	})
+	if _, _, dropped := a.snapshot(); dropped != 5 {
+		t.Fatalf("dropped = %d, want 5", dropped)
+	}
+	stopAlerter(t, a, cancel)
+}
+
+// Shutdown while deliveries are parked on the semaphore: each is counted and
+// released exactly once.
+func TestShutdownWithDeliveriesParkedOnSemaphore(t *testing.T) {
+	setTimeouts(t, 30*time.Second, 30*time.Second)
+	hang, hangStarted := hangingServer(t)
+
+	var cs []model.AlertContact
+	for i := int64(0); i < 4; i++ {
+		cs = append(cs, model.AlertContact{ID: 10 + i, Type: "webhook", Value: hang.URL})
+	}
+	fs := &fakeStore{contacts: map[int64][]model.AlertContact{1: cs, 2: cs}}
+	ch := make(chan model.StateChangeEvent)
+	a := NewAlerter(fs, ch, &config.Config{})
+	a.sem = make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go a.Start(ctx)
+
+	sendWithin(t, ch, testEventFor(1, 1), time.Second)
+	sendWithin(t, ch, testEventFor(1, 2), time.Second)
+	eventually(t, "1 in flight, 3 parked, 4 queued", func() bool {
+		_, total, _ := a.snapshot()
+		return len(hangStarted) == 1 && a.waitingTotal() == 3 && total == 7
+	})
+
+	stopAlerter(t, a, cancel)
+	tenants, total, dropped := a.snapshot()
+	if tenants != 0 || total != 0 {
+		t.Fatalf("after shutdown: %d tenants, %d pending; want 0, 0", tenants, total)
+	}
+	if dropped != 8 {
+		t.Fatalf("dropped = %d, want 8 (1 aborted + 3 parked + 4 queued)", dropped)
+	}
+}
+
+// While a delivery to a contact is in flight, flapping events for the same
+// monitor collapse into one queued delivery carrying the latest state.
+func TestCoalescingDeliversLatestState(t *testing.T) {
+	setTimeouts(t, 5*time.Second, 5*time.Second)
+
+	got := make(chan webhookPayload, 10)
+	releaseFirst := make(chan struct{})
+	var first atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p webhookPayload
+		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+			t.Errorf("decode: %v", err)
+		}
+		got <- p
+		if first.CompareAndSwap(false, true) {
+			<-releaseFirst
+		}
+	}))
+	defer srv.Close()
+
+	fs := &fakeStore{contacts: map[int64][]model.AlertContact{
+		1: {{ID: 10, Type: "webhook", Value: srv.URL}},
+	}}
+	ch := make(chan model.StateChangeEvent) // unbuffered
+	a := NewAlerter(fs, ch, &config.Config{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go a.Start(ctx)
+
+	ev := func(old, status, msg string) model.StateChangeEvent {
+		e := testEventFor(1, 1)
+		e.OldStatus, e.NewStatus, e.Result.Message = old, status, msg
+		return e
+	}
+	sendWithin(t, ch, ev("up", "down", "e0"), time.Second)
+	if p := <-got; p.Message != "e0" {
+		t.Fatalf("first delivery: got %q, want e0", p.Message)
+	}
+	sendWithin(t, ch, ev("down", "up", "e1"), time.Second)
+	sendWithin(t, ch, ev("up", "down", "e2"), time.Second)
+	sendWithin(t, ch, ev("down", "up", "e3"), time.Second)
+	sendWithin(t, ch, ev("up", "down", "e4"), time.Second)
+	sendWithin(t, ch, ev("down", "up", "e5"), time.Second)
+	// Monitor 99 has no contacts: once it is accepted, e5 has been enqueued.
+	sendWithin(t, ch, testEventFor(1, 99), time.Second)
+	if p := a.tenantPending(1); p != 1 {
+		t.Fatalf("tenant pending = %d, want 1 (coalesced)", p)
+	}
+	close(releaseFirst)
+
+	select {
+	case p := <-got:
+		if p.Message != "e5" || p.Status != "up" {
+			t.Fatalf("coalesced delivery: got %s/%q, want up/e5", p.Status, p.Message)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("coalesced delivery never arrived")
+	}
+	select {
+	case p := <-got:
+		t.Fatalf("unexpected extra delivery %s/%q", p.Status, p.Message)
+	case <-time.After(200 * time.Millisecond):
+	}
+	eventually(t, "2 alert logs", func() bool { return fs.logCount() == 2 })
+	if _, _, dropped := a.snapshot(); dropped != 0 {
+		t.Fatalf("dropped = %d, want 0", dropped)
+	}
+	stopAlerter(t, a, cancel)
+}
+
+// A tenant's hanging contact fills only its own lane, so the tenant's healthy
+// contact keeps receiving every alert under a volume that exceeds the tenant
+// backlog.
+func TestHangingContactDoesNotCauseDropsForSameTenantsHealthyContact(t *testing.T) {
+	setTimeouts(t, 30*time.Second, 30*time.Second)
+	hang, _ := hangingServer(t)
+
+	var goodHits atomic.Int32
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		goodHits.Add(1)
+	}))
+	defer good.Close()
+
+	const events = defaultTenantBacklog + 20
+	contacts := map[int64][]model.AlertContact{}
+	for m := int64(1); m <= events; m++ {
+		contacts[m] = []model.AlertContact{
+			{ID: 10, Type: "webhook", Value: hang.URL},
+			{ID: 20, Type: "webhook", Value: good.URL},
+		}
+	}
+	fs := &fakeStore{contacts: contacts}
+	ch := make(chan model.StateChangeEvent)
+	a := NewAlerter(fs, ch, &config.Config{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go a.Start(ctx)
+
+	// Distinct monitors: nothing is coalesced.
+	for i := int64(1); i <= events; i++ {
+		sendWithin(t, ch, testEventFor(1, i), time.Second)
+		eventually(t, "healthy contact to receive the alert", func() bool { return goodHits.Load() == int32(i) })
+	}
+	_, _, dropped := a.snapshot()
+	if want := int64(events - 1 - defaultLaneBacklog); dropped != want {
+		t.Fatalf("dropped = %d, want %d (hanging lane overflow only)", dropped, want)
+	}
+	if p := a.tenantPending(1); p != defaultLaneBacklog {
+		t.Fatalf("tenant pending = %d, want %d", p, defaultLaneBacklog)
+	}
+	stopAlerter(t, a, cancel)
 }
 
 // fakeSMTP serves one SMTP session. ehloOK controls whether EHLO is accepted

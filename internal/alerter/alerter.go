@@ -26,6 +26,11 @@ const (
 	// for a free slot. Beyond that, new deliveries of that tenant are dropped.
 	defaultTenantBacklog = 100
 
+	// defaultLaneBacklog bounds how many deliveries may wait for one contact
+	// of a tenant, so a hanging contact cannot fill the whole tenant backlog
+	// and cause drops for the tenant's healthy contacts.
+	defaultLaneBacklog = 16
+
 	// defaultTotalBacklog bounds the waiting deliveries across all tenants, so
 	// memory stays bounded however many tenants are affected at once.
 	defaultTotalBacklog = 10000
@@ -61,7 +66,8 @@ type tenant struct {
 	userID   int64
 	lanes    map[int64]*lane // by contact ID; only lanes that are queued or active
 	ready    []*lane         // lanes with queued deliveries and none in flight, FIFO
-	pending  int             // queued deliveries, not yet started
+	pending  int             // deliveries not yet holding a global slot: queued + waiting
+	waiting  int             // dequeued by a worker, waiting for a global slot
 	workers  int             // running worker goroutines (<= Alerter.maxPerTenant)
 	inFlight int             // workers currently delivering
 
@@ -76,8 +82,10 @@ type tenant struct {
 // one delivery per contact, appended to the owning tenant's lane for that
 // contact. A tenant runs at most maxPerTenant worker goroutines, each of which
 // also needs a global slot (sem) to send, and a lane has at most one delivery
-// in flight. A tenant's queued deliveries are capped at tenantBacklog (all
-// tenants' at totalBacklog); overflow is dropped with a rate-limited warning.
+// in flight. Deliveries not yet holding a global slot are capped at
+// laneBacklog per contact, tenantBacklog per tenant and totalBacklog overall.
+// A newer event for a monitor replaces its queued delivery to the same
+// contact; other overflow is dropped with a rate-limited warning.
 type Alerter struct {
 	store   store.AlerterStore
 	alertCh chan model.StateChangeEvent
@@ -86,6 +94,7 @@ type Alerter struct {
 
 	// Limits; fields rather than constants so tests can shrink them before Start.
 	maxPerTenant  int
+	laneBacklog   int
 	tenantBacklog int
 	totalBacklog  int
 
@@ -110,6 +119,7 @@ func NewAlerter(s store.AlerterStore, alertCh chan model.StateChangeEvent, cfg *
 		cfg:           cfg,
 		done:          make(chan struct{}),
 		maxPerTenant:  defaultMaxSendsPerTenant,
+		laneBacklog:   defaultLaneBacklog,
 		tenantBacklog: defaultTenantBacklog,
 		totalBacklog:  defaultTotalBacklog,
 		sem:           make(chan struct{}, defaultMaxConcurrentSends),
@@ -195,8 +205,9 @@ func (a *Alerter) handleEvent(ctx context.Context, event model.StateChangeEvent)
 }
 
 // enqueue appends d to its tenant's lane for the contact and starts a worker
-// for the tenant if needed and allowed. It never blocks on delivery; when the
-// backlog is full, d is dropped.
+// for the tenant if needed and allowed. If the lane already queues a delivery
+// for the same monitor, d replaces it. It never blocks on delivery; when a
+// backlog (lane, tenant or global) is full, d is dropped.
 func (a *Alerter) enqueue(ctx context.Context, d delivery) {
 	userID := d.event.Monitor.UserID
 
@@ -208,7 +219,29 @@ func (a *Alerter) enqueue(ctx context.Context, d delivery) {
 		t = &tenant{userID: userID, lanes: make(map[int64]*lane)}
 	}
 
-	if t.pending >= a.tenantBacklog || a.totalPending >= a.totalBacklog {
+	l := t.lanes[d.contact.ID]
+	if l != nil {
+		// Coalesce: a queued, not yet started delivery for the same monitor
+		// is replaced in place (same position, counters unchanged), so a slow
+		// contact gets the latest state of each monitor instead of every
+		// flap. Only l.queue is searched: the delivery in flight (or waiting
+		// for a slot) has left it and is never replaced. Trade-off: the
+		// contact may skip intermediate states, and may receive a state equal
+		// to the one it last got (in flight "down", queued "up" replaced by
+		// "down": it gets down, then down with old_status "up"). Consumers
+		// must treat each alert as the monitor's current state, not as one
+		// link of a transition chain; the last state delivered is always the
+		// latest.
+		for i := range l.queue {
+			if l.queue[i].event.Monitor.ID == d.event.Monitor.ID {
+				l.queue[i] = d
+				return
+			}
+		}
+	}
+
+	if (l != nil && len(l.queue) >= a.laneBacklog) ||
+		t.pending >= a.tenantBacklog || a.totalPending >= a.totalBacklog {
 		// t is only stored if it has work; a tenant over its own backlog
 		// always has (pending > 0 implies a worker), an idle tenant hitting
 		// the global cap is not kept, so the map does not grow.
@@ -217,7 +250,6 @@ func (a *Alerter) enqueue(ctx context.Context, d delivery) {
 	}
 	a.tenants[userID] = t
 
-	l := t.lanes[d.contact.ID]
 	if l == nil {
 		l = &lane{contactID: d.contact.ID}
 		t.lanes[d.contact.ID] = l
@@ -289,12 +321,11 @@ func (a *Alerter) runWorker(ctx context.Context, t *tenant) {
 		l.queue[0] = delivery{}
 		l.queue = l.queue[1:]
 		l.active = true
-		t.pending--
-		a.totalPending--
+		t.waiting++ // still counted in pending until it holds a global slot
 		t.inFlight++
 		a.mu.Unlock()
 
-		a.acquireAndDeliver(ctx, d)
+		a.acquireAndDeliver(ctx, t, d)
 
 		a.mu.Lock()
 		t.inFlight--
@@ -309,12 +340,25 @@ func (a *Alerter) runWorker(ctx context.Context, t *tenant) {
 }
 
 // acquireAndDeliver waits for a global send slot and delivers d, unless ctx is
-// cancelled first.
-func (a *Alerter) acquireAndDeliver(ctx context.Context, d delivery) {
+// cancelled first. d, dequeued by a worker of t, counts in the pending
+// counters until the wait ends either way; the counters are released here,
+// exactly once.
+func (a *Alerter) acquireAndDeliver(ctx context.Context, t *tenant, d delivery) {
+	var acquired bool
 	select {
 	case a.sem <- struct{}{}:
+		acquired = true
 	case <-ctx.Done():
-		a.countDropped(1)
+	}
+	a.mu.Lock()
+	t.waiting--
+	t.pending--
+	a.totalPending--
+	if !acquired {
+		a.dropped++
+	}
+	a.mu.Unlock()
+	if !acquired {
 		return
 	}
 	defer func() { <-a.sem }()
@@ -333,14 +377,16 @@ func (a *Alerter) countDropped(n int) {
 
 // discardQueuedLocked drops every queued delivery of t (used on shutdown).
 // Lanes with a delivery in flight are kept until that delivery returns.
-// a.mu must be held.
+// Deliveries waiting for a global slot are not queued: acquireAndDeliver
+// releases their counters. a.mu must be held.
 func (a *Alerter) discardQueuedLocked(t *tenant) {
-	if t.pending == 0 {
+	queued := t.pending - t.waiting
+	if queued == 0 {
 		return
 	}
 	slog.Warn("alerter stopping: dropping queued alerts",
 		"user_id", t.userID,
-		"dropped", t.pending,
+		"dropped", queued,
 	)
 	for id, l := range t.lanes {
 		l.queue = nil
@@ -349,9 +395,9 @@ func (a *Alerter) discardQueuedLocked(t *tenant) {
 		}
 	}
 	t.ready = nil
-	a.dropped += int64(t.pending)
-	a.totalPending -= t.pending
-	t.pending = 0
+	a.dropped += int64(queued)
+	a.totalPending -= queued
+	t.pending = t.waiting
 }
 
 // removeTenantLocked forgets a tenant whose last worker is exiting; at that
