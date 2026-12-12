@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -58,7 +60,7 @@ func setTimes(t *testing.T, s *SQLiteStore, id int64, lastPing, lastChecked stri
 
 func isDue(t *testing.T, s *SQLiteStore, id int64) bool {
 	t.Helper()
-	due, err := s.GetDueMonitors(context.Background())
+	due, err := s.GetDueMonitors(context.Background(), 0)
 	if err != nil {
 		t.Fatalf("get due monitors: %v", err)
 	}
@@ -141,10 +143,13 @@ func TestHeartbeatOverdueFlow(t *testing.T) {
 		t.Fatal("overdue heartbeat not due")
 	}
 	// Scheduler tick marks it, worker saves a "down" result.
-	if err := s.UpdateMonitorStatus(ctx, id, "up", time.Now()); err != nil {
+	if err := s.MarkMonitorChecked(ctx, id, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SaveCheckResult(ctx, id, &model.CheckResult{MonitorID: id, Status: "down", Message: "overdue", CheckedAt: time.Now()}, "down", false, 1); err != nil {
+	if _, _, err := s.SaveCheckResult(ctx, id, &model.CheckResult{MonitorID: id, Status: "down", Message: "overdue", CheckedAt: time.Now()},
+		func(cur MonitorCheckState) CheckStateUpdate {
+			return CheckStateUpdate{Status: "down", ConsecutiveFails: cur.ConsecutiveFails + 1}
+		}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -204,5 +209,224 @@ func TestGetDueMonitorsNonHeartbeatUnchanged(t *testing.T) {
 	setTimes(t, s, m.ID, "", ts(-61*time.Second))
 	if !isDue(t, s, m.ID) {
 		t.Fatal("http monitor not due after its interval")
+	}
+}
+
+func createHTTP(t *testing.T, s *SQLiteStore, userID int64, name string, intervalSecs int) int64 {
+	t.Helper()
+	m, err := s.CreateMonitor(context.Background(), &model.Monitor{
+		UserID: userID, Name: name, Type: "http", Target: "https://example.com",
+		IntervalSecs: intervalSecs, TimeoutSecs: 5, ConfirmationCount: 1, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m.ID
+}
+
+type monitorRow struct {
+	status      string
+	fails       int
+	lastChecked sql.NullString
+}
+
+func readRow(t *testing.T, s *SQLiteStore, id int64) monitorRow {
+	t.Helper()
+	var r monitorRow
+	if err := s.db.QueryRow("SELECT status, consecutive_fails, last_checked_at FROM monitors WHERE id = ?", id).
+		Scan(&r.status, &r.fails, &r.lastChecked); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func TestMarkMonitorCheckedOnlyTouchesLastChecked(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	userID, _ := s.EnsureUser(ctx, "auth0|mark", "m@example.com")
+	id := createHTTP(t, s, userID, "web", 60)
+	if _, err := s.db.Exec("UPDATE monitors SET status = 'down', consecutive_fails = 4 WHERE id = ?", id); err != nil {
+		t.Fatal(err)
+	}
+
+	at := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
+	if err := s.MarkMonitorChecked(ctx, id, at); err != nil {
+		t.Fatal(err)
+	}
+	r := readRow(t, s, id)
+	if r.status != "down" || r.fails != 4 {
+		t.Fatalf("status/fails changed by mark: %+v", r)
+	}
+	if r.lastChecked.String != at.Format(timeFormat) {
+		t.Fatalf("last_checked_at = %q, want %q", r.lastChecked.String, at.Format(timeFormat))
+	}
+
+	// Never moves backwards (a finished check may have written a later value).
+	if err := s.MarkMonitorChecked(ctx, id, at.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if r := readRow(t, s, id); r.lastChecked.String != at.Format(timeFormat) {
+		t.Fatalf("last_checked_at moved backwards to %q", r.lastChecked.String)
+	}
+}
+
+func TestGetDueMonitorsNonPositiveInterval(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	userID, _ := s.EnsureUser(ctx, "auth0|legacy", "l@example.com")
+
+	for _, interval := range []int{0, -5} {
+		id := createHTTP(t, s, userID, "legacy", 60)
+		hb := createHeartbeat(t, s, userID, "legacytok"+string(rune('a'-interval)), 60)
+		if _, err := s.db.Exec("UPDATE monitors SET interval_secs = ? WHERE id IN (?, ?)", interval, id, hb); err != nil {
+			t.Fatal(err)
+		}
+
+		// Checked in the current second: not due (before the fix, due on
+		// every tick because "now - 0 seconds" >= last_checked_at).
+		setTimes(t, s, id, "", ts(0))
+		if isDue(t, s, id) {
+			t.Fatalf("interval %d: http monitor checked just now is due", interval)
+		}
+		setTimes(t, s, id, "", ts(-2*time.Second))
+		if !isDue(t, s, id) {
+			t.Fatalf("interval %d: http monitor not due after 1s", interval)
+		}
+
+		// Heartbeat pinged and evaluated just now: not due.
+		setTimes(t, s, hb, ts(0), ts(0))
+		if isDue(t, s, hb) {
+			t.Fatalf("interval %d: heartbeat pinged just now is due", interval)
+		}
+		// Overdue (treated as a 1s interval) and not evaluated since: due once.
+		setTimes(t, s, hb, ts(-5*time.Second), ts(-5*time.Second))
+		if !isDue(t, s, hb) {
+			t.Fatalf("interval %d: overdue heartbeat not due", interval)
+		}
+		for _, mid := range []int64{id, hb} {
+			if err := s.SetMonitorEnabled(ctx, mid, userID, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+func TestGetDueMonitorsOrderAndLimit(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	userID, _ := s.EnsureUser(ctx, "auth0|order", "o@example.com")
+
+	// Created in an order unrelated to how long they have been waiting.
+	recent := createHTTP(t, s, userID, "recent", 60)
+	never1 := createHTTP(t, s, userID, "never1", 60)
+	oldest := createHTTP(t, s, userID, "oldest", 60)
+	never2 := createHTTP(t, s, userID, "never2", 60)
+	middle := createHTTP(t, s, userID, "middle", 60)
+	setTimes(t, s, recent, "", ts(-2*time.Minute))
+	setTimes(t, s, oldest, "", ts(-time.Hour))
+	setTimes(t, s, middle, "", ts(-10*time.Minute))
+
+	due, err := s.GetDueMonitors(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []int64
+	for _, m := range due {
+		got = append(got, m.ID)
+	}
+	want := []int64{never1, never2, oldest, middle, recent}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("due order = %v, want %v (never checked, then oldest)", got, want)
+	}
+
+	due, err = s.GetDueMonitors(ctx, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(due) != 3 || due[2].ID != oldest {
+		t.Fatalf("limit 3 returned %d monitors, want the 3 longest-waiting", len(due))
+	}
+}
+
+func TestSaveCheckResultUsesCurrentState(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	userID, _ := s.EnsureUser(ctx, "auth0|save", "s@example.com")
+	id := createHTTP(t, s, userID, "web", 60)
+	if _, err := s.db.Exec("UPDATE monitors SET status = 'up', consecutive_fails = 2 WHERE id = ?", id); err != nil {
+		t.Fatal(err)
+	}
+
+	checkedAt := time.Now().UTC().Truncate(time.Second)
+	cur, upd, err := s.SaveCheckResult(ctx, id, &model.CheckResult{MonitorID: id, Status: "down", CheckedAt: checkedAt},
+		func(cur MonitorCheckState) CheckStateUpdate {
+			return CheckStateUpdate{Status: "down", ConsecutiveFails: cur.ConsecutiveFails + 1}
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.Status != "up" || cur.ConsecutiveFails != 2 {
+		t.Fatalf("decide saw %+v, want the stored state", cur)
+	}
+	r := readRow(t, s, id)
+	if r.status != "down" || r.fails != 3 || r.lastChecked.String != checkedAt.Format(timeFormat) {
+		t.Fatalf("row = %+v, want down/3/%s (update %+v)", r, checkedAt.Format(timeFormat), upd)
+	}
+}
+
+// TestSaveCheckResultHeartbeatPingAfterSnapshot replays a ping that lands
+// between the scheduler's due query and the worker's save.
+func TestSaveCheckResultHeartbeatPingAfterSnapshot(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	userID, _ := s.EnsureUser(ctx, "auth0|race", "r@example.com")
+	id := createHeartbeat(t, s, userID, "racetok", 60)
+	setTimes(t, s, id, ts(-61*time.Second), ts(-61*time.Second))
+	if _, err := s.db.Exec("UPDATE monitors SET status = 'up' WHERE id = ?", id); err != nil {
+		t.Fatal(err)
+	}
+
+	due, err := s.GetDueMonitors(ctx, 0)
+	if err != nil || len(due) != 1 {
+		t.Fatalf("due = %v, err %v", due, err)
+	}
+	snapshot := due[0]
+	if err := s.MarkMonitorChecked(ctx, id, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	// The ping handler's store calls.
+	if _, err := s.UpdateHeartbeatPing(ctx, "racetok"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateMonitorStatus(ctx, id, "up", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	// The worker saves the "down" computed from the snapshot.
+	var seen MonitorCheckState
+	_, upd, err := s.SaveCheckResult(ctx, id, &model.CheckResult{MonitorID: id, Status: "down", CheckedAt: time.Now()},
+		func(cur MonitorCheckState) CheckStateUpdate {
+			seen = cur
+			if cur.HeartbeatLastPing != nil && cur.HeartbeatLastPing.After(*snapshot.HeartbeatLastPing) {
+				return CheckStateUpdate{Discard: true}
+			}
+			return CheckStateUpdate{Status: "down", ConsecutiveFails: 1}
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !upd.Discard {
+		t.Fatalf("newer ping not visible inside the transaction: %+v", seen)
+	}
+	if r := readRow(t, s, id); r.status != "up" {
+		t.Fatalf("status = %q after a ping, want up", r.status)
+	}
+	var rows int
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM check_results WHERE monitor_id = ?", id).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 0 {
+		t.Fatalf("discarded result was inserted (%d rows)", rows)
 	}
 }

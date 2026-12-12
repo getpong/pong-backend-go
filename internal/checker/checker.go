@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,22 +18,43 @@ import (
 
 // isTimeout returns true if the error is a timeout (context deadline or net timeout).
 func isTimeout(err error) bool {
-	if err == context.DeadlineExceeded {
+	if errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
-	if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-		return true
-	}
-	return false
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // timeoutMsg returns a user-friendly message for timeout errors, or formats
 // the original error if it's not a timeout.
-func timeoutMsg(err error, timeoutSecs int) string {
+func timeoutMsg(err error, timeout time.Duration) string {
 	if isTimeout(err) {
-		return fmt.Sprintf("timed out after %ds", timeoutSecs)
+		return fmt.Sprintf("timed out after %ds", int(timeout/time.Second))
 	}
 	return err.Error()
+}
+
+const (
+	// DefaultCheckTimeout is used when a monitor has no usable timeout stored.
+	DefaultCheckTimeout = 10 * time.Second
+	// MaxCheckTimeout is the hard upper bound for any single check, whatever
+	// value is stored in the database. It must match the API-side limit
+	// (maxTimeoutSecs in internal/api/monitors.go).
+	MaxCheckTimeout = 60 * time.Second
+)
+
+// effectiveTimeout converts a monitor's stored timeout_secs into the duration
+// actually used by a checker. Rows created before the API validated this
+// field may hold 0, negative or huge values; those must never let a single
+// check hold a worker for longer than MaxCheckTimeout.
+func effectiveTimeout(timeoutSecs int) time.Duration {
+	if timeoutSecs <= 0 {
+		return DefaultCheckTimeout
+	}
+	if timeoutSecs >= int(MaxCheckTimeout/time.Second) {
+		return MaxCheckTimeout
+	}
+	return time.Duration(timeoutSecs) * time.Second
 }
 
 // Checker defines the interface for performing health checks on monitors.
@@ -74,10 +96,7 @@ func (h *HTTPChecker) Check(ctx context.Context, m model.Monitor) model.CheckRes
 		CheckedAt: now,
 	}
 
-	timeout := time.Duration(m.TimeoutSecs) * time.Second
-	if timeout == 0 {
-		timeout = 10 * time.Second
-	}
+	timeout := effectiveTimeout(m.TimeoutSecs)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -117,7 +136,7 @@ func (h *HTTPChecker) Check(ctx context.Context, m model.Monitor) model.CheckRes
 
 	if err != nil {
 		result.Status = "down"
-		result.Message = fmt.Sprintf("request failed: %s", timeoutMsg(err, m.TimeoutSecs))
+		result.Message = fmt.Sprintf("request failed: %s", timeoutMsg(err, timeout))
 		return result
 	}
 	defer resp.Body.Close()
@@ -207,25 +226,29 @@ func (c *SSLChecker) Check(ctx context.Context, m model.Monitor) model.CheckResu
 		host = net.JoinHostPort(host, "443")
 	}
 
-	timeout := time.Duration(m.TimeoutSecs) * time.Second
-	if timeout == 0 {
-		timeout = 10 * time.Second
-	}
+	timeout := effectiveTimeout(m.TimeoutSecs)
 
-	dialer := &net.Dialer{Timeout: timeout}
+	// Bound the whole check (TCP connect + TLS handshake) by the effective
+	// timeout, and honour scheduler shutdown via ctx.
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	dialer := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: timeout},
+		Config:    &tls.Config{InsecureSkipVerify: false},
+	}
 	start := time.Now()
-	conn, err := tls.DialWithDialer(dialer, "tcp", host, &tls.Config{
-		InsecureSkipVerify: false,
-	})
+	rawConn, err := dialer.DialContext(ctx, "tcp", host)
 	latency := time.Since(start)
 	result.LatencyMs = int(latency.Milliseconds())
 
 	if err != nil {
 		result.Status = "down"
-		result.Message = fmt.Sprintf("TLS connection failed: %s", timeoutMsg(err, m.TimeoutSecs))
+		result.Message = fmt.Sprintf("TLS connection failed: %s", timeoutMsg(err, timeout))
 		return result
 	}
-	defer conn.Close()
+	defer rawConn.Close()
+	conn := rawConn.(*tls.Conn)
 
 	certs := conn.ConnectionState().PeerCertificates
 	if len(certs) == 0 {
@@ -312,10 +335,7 @@ func (c *DNSChecker) Check(ctx context.Context, m model.Monitor) model.CheckResu
 		CheckedAt: now,
 	}
 
-	timeout := time.Duration(m.TimeoutSecs) * time.Second
-	if timeout == 0 {
-		timeout = 10 * time.Second
-	}
+	timeout := effectiveTimeout(m.TimeoutSecs)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -389,7 +409,7 @@ func (c *DNSChecker) Check(ctx context.Context, m model.Monitor) model.CheckResu
 
 	if err != nil {
 		result.Status = "down"
-		result.Message = fmt.Sprintf("DNS lookup failed: %s", timeoutMsg(err, m.TimeoutSecs))
+		result.Message = fmt.Sprintf("DNS lookup failed: %s", timeoutMsg(err, timeout))
 		return result
 	}
 
@@ -442,15 +462,16 @@ func (c *PortChecker) Check(ctx context.Context, m model.Monitor) model.CheckRes
 		return result
 	}
 
-	timeout := time.Duration(m.TimeoutSecs) * time.Second
-	if timeout == 0 {
-		timeout = 10 * time.Second
-	}
+	timeout := effectiveTimeout(m.TimeoutSecs)
 
 	protocol := m.Protocol
 	if protocol == "" {
 		protocol = "tcp"
 	}
+
+	// Bound the whole check by the effective timeout as well as per-op deadlines.
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
 	dialer := &net.Dialer{Timeout: timeout}
 	start := time.Now()
@@ -462,13 +483,22 @@ func (c *PortChecker) Check(ctx context.Context, m model.Monitor) model.CheckRes
 
 		if err != nil {
 			result.Status = "down"
-			result.Message = fmt.Sprintf("connection failed: %s", timeoutMsg(err, m.TimeoutSecs))
+			result.Message = fmt.Sprintf("connection failed: %s", timeoutMsg(err, timeout))
 			return result
 		}
 		defer conn.Close()
 
-		// Send a small probe and wait for a response or timeout.
-		conn.SetDeadline(time.Now().Add(timeout))
+		// Send a small probe and wait for a response or timeout. The
+		// connection shares the check's overall deadline (set above from the
+		// effective timeout, including the dial time), so the whole check
+		// takes at most timeout. Read ignores ctx, so cancellation (shutdown)
+		// is propagated by moving the deadline to now; the resulting timeout
+		// error is classified like any other read timeout below.
+		if deadline, ok := ctx.Deadline(); ok {
+			conn.SetDeadline(deadline)
+		}
+		stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
+		defer stop()
 		if _, err := conn.Write([]byte{0}); err != nil {
 			result.Status = "down"
 			result.Message = fmt.Sprintf("write failed: %v", err)
@@ -502,7 +532,7 @@ func (c *PortChecker) Check(ctx context.Context, m model.Monitor) model.CheckRes
 
 	if err != nil {
 		result.Status = "down"
-		result.Message = fmt.Sprintf("connection failed: %s", timeoutMsg(err, m.TimeoutSecs))
+		result.Message = fmt.Sprintf("connection failed: %s", timeoutMsg(err, timeout))
 		return result
 	}
 	conn.Close()

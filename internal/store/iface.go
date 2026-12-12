@@ -11,14 +11,47 @@ import (
 // and persist check results. Extracting this interface allows swapping the
 // storage backend (e.g. PostgreSQL) without changing the checker package.
 type CheckerStore interface {
-	GetDueMonitors(ctx context.Context) ([]model.Monitor, error)
-	UpdateMonitorStatus(ctx context.Context, id int64, status string, lastCheckedAt time.Time) error
+	// GetDueMonitors returns enabled monitors whose next check is due, the
+	// longest-waiting first (never checked, then oldest last_checked_at).
+	// limit <= 0 means no limit. AlertContactIDs is not populated.
+	GetDueMonitors(ctx context.Context, limit int) ([]model.Monitor, error)
+	// MarkMonitorChecked sets only last_checked_at (never moving it
+	// backwards). The scheduler calls it when it hands a monitor to a worker,
+	// so the monitor is not due again while the check runs. It must not touch
+	// status or consecutive_fails, which may be written concurrently by the
+	// heartbeat ping handler or a finishing check.
+	MarkMonitorChecked(ctx context.Context, id int64, at time.Time) error
 	InsertCheckResult(ctx context.Context, cr *model.CheckResult) error
 	IncrementConsecutiveFails(ctx context.Context, monitorID int64) (int, error)
 	ResetConsecutiveFails(ctx context.Context, monitorID int64) error
 	UpdateSSLExpiry(ctx context.Context, monitorID int64, expiryAt time.Time) error
 	DecryptMonitorAuth(m *model.Monitor) (string, error)
-	SaveCheckResult(ctx context.Context, monitorID int64, result *model.CheckResult, status string, resetFails bool, newFailCount int) error
+	// SaveCheckResult persists a check result and updates the monitor's
+	// status, consecutive_fails and last_checked_at atomically. decide is
+	// called inside the transaction with the monitor's current state (not the
+	// snapshot the check was dispatched from) and returns the state to write.
+	// If decide returns Discard, nothing is written and SaveCheckResult
+	// returns nil. The returned values are those decide was called with and
+	// returned; they are only meaningful when err is nil.
+	SaveCheckResult(ctx context.Context, monitorID int64, result *model.CheckResult, decide func(cur MonitorCheckState) CheckStateUpdate) (MonitorCheckState, CheckStateUpdate, error)
+}
+
+// MonitorCheckState is the part of a monitor's row that changes as checks
+// and heartbeat pings are recorded.
+type MonitorCheckState struct {
+	Status            string
+	ConsecutiveFails  int
+	HeartbeatLastPing *time.Time
+}
+
+// CheckStateUpdate is the monitor state to write together with a check
+// result.
+type CheckStateUpdate struct {
+	Status           string
+	ConsecutiveFails int
+	// Discard drops the check result entirely (e.g. a heartbeat "down" that
+	// a newer ping has already superseded).
+	Discard bool
 }
 
 // AlerterStore is consumed by the alerter to fetch contacts and log alerts.

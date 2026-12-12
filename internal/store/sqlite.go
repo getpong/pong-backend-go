@@ -619,7 +619,21 @@ func (s *SQLiteStore) SetMonitorEnabled(ctx context.Context, id, userID int64, e
 	return nil
 }
 
-func (s *SQLiteStore) GetDueMonitors(ctx context.Context) ([]model.Monitor, error) {
+// GetDueMonitors returns the enabled monitors whose next check is due, the
+// longest-waiting first: never checked (NULL last_checked_at), then oldest
+// last_checked_at, then id. Under saturation the scheduler dispatches in this
+// order, so no monitor is starved. limit <= 0 means no limit.
+//
+// interval_secs is treated as at least 1 second: legacy rows with 0 or a
+// negative interval would otherwise be due on every tick.
+//
+// AlertContactIDs is not populated: neither the checkers nor the alerter
+// (which loads contacts with GetAlertContactsForMonitor) use it, and loading
+// it cost one extra query per due monitor on every tick.
+func (s *SQLiteStore) GetDueMonitors(ctx context.Context, limit int) ([]model.Monitor, error) {
+	if limit <= 0 {
+		limit = -1 // SQLite: no limit
+	}
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+monitorColumns+`
 		FROM monitors
@@ -627,17 +641,20 @@ func (s *SQLiteStore) GetDueMonitors(ctx context.Context) ([]model.Monitor, erro
 			AND (
 				(type != 'heartbeat'
 					AND (last_checked_at IS NULL
-						OR last_checked_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-' || interval_secs || ' seconds')))
+						OR last_checked_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-' || MAX(interval_secs, 1) || ' seconds')))
 				OR (type = 'heartbeat'
 					AND heartbeat_last_ping IS NOT NULL
-					AND heartbeat_last_ping <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-' || interval_secs || ' seconds')
+					AND heartbeat_last_ping <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-' || MAX(interval_secs, 1) || ' seconds')
 					-- Overdue. Evaluate it once when it becomes overdue (not yet
 					-- checked since last_ping + interval), then at most once per
 					-- interval while it stays overdue.
 					AND (last_checked_at IS NULL
-						OR last_checked_at < strftime('%Y-%m-%dT%H:%M:%SZ', heartbeat_last_ping, '+' || interval_secs || ' seconds')
-						OR last_checked_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-' || interval_secs || ' seconds')))
-			)`,
+						OR last_checked_at < strftime('%Y-%m-%dT%H:%M:%SZ', heartbeat_last_ping, '+' || MAX(interval_secs, 1) || ' seconds')
+						OR last_checked_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-' || MAX(interval_secs, 1) || ' seconds')))
+			)
+		ORDER BY last_checked_at ASC NULLS FIRST, id ASC
+		LIMIT ?`,
+		limit,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("get due monitors: %w", err)
@@ -650,14 +667,22 @@ func (s *SQLiteStore) GetDueMonitors(ctx context.Context) ([]model.Monitor, erro
 		if err != nil {
 			return nil, err
 		}
-		ids, err := s.getAlertContactIDs(ctx, m.ID)
-		if err != nil {
-			return nil, err
-		}
-		m.AlertContactIDs = ids
 		monitors = append(monitors, *m)
 	}
 	return monitors, rows.Err()
+}
+
+// MarkMonitorChecked sets only last_checked_at, never moving it backwards
+// (a check that finished in the meantime may already have written a later
+// value). Status and consecutive_fails are left untouched.
+func (s *SQLiteStore) MarkMonitorChecked(ctx context.Context, id int64, at time.Time) error {
+	ts := at.UTC().Format(timeFormat)
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE monitors SET last_checked_at = ?
+		WHERE id = ? AND (last_checked_at IS NULL OR last_checked_at < ?)`,
+		ts, id, ts,
+	)
+	return err
 }
 
 func (s *SQLiteStore) UpdateMonitorStatus(ctx context.Context, id int64, status string, lastCheckedAt time.Time) error {
@@ -873,42 +898,71 @@ func (s *SQLiteStore) ResetConsecutiveFails(ctx context.Context, monitorID int64
 }
 
 // SaveCheckResult persists a check result and updates the monitor state in a
-// single transaction. This replaces the previous 3 separate writes
-// (InsertCheckResult + IncrementConsecutiveFails/ResetConsecutiveFails + UpdateMonitorStatus).
-func (s *SQLiteStore) SaveCheckResult(ctx context.Context, monitorID int64, result *model.CheckResult, status string, resetFails bool, newFailCount int) error {
+// single transaction. The monitor's current status, consecutive_fails and
+// heartbeat_last_ping are read inside the transaction and passed to decide,
+// so a heartbeat ping or another write that landed after the scheduler's due
+// query is taken into account instead of being overwritten.
+//
+// The transaction starts with the INSERT so that it takes SQLite's write lock
+// before reading the monitor row: the read then sees the latest committed
+// state and no other writer can change the row before the UPDATE (a deferred
+// transaction that read first could also fail with SQLITE_BUSY when
+// upgrading to a write lock in WAL mode).
+func (s *SQLiteStore) SaveCheckResult(ctx context.Context, monitorID int64, result *model.CheckResult, decide func(cur MonitorCheckState) CheckStateUpdate) (MonitorCheckState, CheckStateUpdate, error) {
+	var cur MonitorCheckState
+	var upd CheckStateUpdate
 	now := time.Now().UTC().Format(timeFormat)
 	checkedAt := result.CheckedAt.UTC().Format(timeFormat)
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("begin tx: %w", err)
+		return cur, upd, fmt.Errorf("begin tx: %w", err)
 	}
 	defer tx.Rollback()
 
-	// 1. Insert check result.
+	// 1. Insert check result (takes the write lock).
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO check_results (monitor_id, status, latency_ms, status_code, message, region, checked_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		result.MonitorID, result.Status, result.LatencyMs, result.StatusCode, result.Message, result.Region, checkedAt,
 	); err != nil {
-		return fmt.Errorf("insert check result: %w", err)
+		return cur, upd, fmt.Errorf("insert check result: %w", err)
 	}
 
-	// 2. Update monitor: status, last_checked_at, and consecutive_fails in one statement.
-	var failsExpr string
-	if resetFails {
-		failsExpr = "0"
-	} else {
-		failsExpr = fmt.Sprintf("%d", newFailCount)
+	// 2. Read the current monitor state.
+	var lastPing sql.NullString
+	if err := tx.QueryRowContext(ctx,
+		"SELECT status, consecutive_fails, heartbeat_last_ping FROM monitors WHERE id = ?", monitorID,
+	).Scan(&cur.Status, &cur.ConsecutiveFails, &lastPing); err != nil {
+		return cur, upd, fmt.Errorf("read monitor state: %w", err)
 	}
+	if lastPing.Valid {
+		if t, err := time.Parse(timeFormat, lastPing.String); err == nil {
+			cur.HeartbeatLastPing = &t
+		}
+	}
+
+	upd = decide(cur)
+	if upd.Discard {
+		return cur, upd, nil // rollback: nothing written
+	}
+
+	// 3. Update monitor: status, last_checked_at and consecutive_fails.
+	// last_checked_at never moves backwards (the dispatch mark is later than
+	// the check start).
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE monitors SET status = ?, last_checked_at = ?, consecutive_fails = `+failsExpr+`, updated_at = ? WHERE id = ?`,
-		status, checkedAt, now, monitorID,
+		`UPDATE monitors SET status = ?, consecutive_fails = ?, updated_at = ?,
+			last_checked_at = CASE WHEN last_checked_at IS NULL OR last_checked_at < ? THEN ? ELSE last_checked_at END
+		WHERE id = ?`,
+		upd.Status, upd.ConsecutiveFails, now, checkedAt, checkedAt, monitorID,
 	); err != nil {
-		return fmt.Errorf("update monitor: %w", err)
+		return cur, upd, fmt.Errorf("update monitor: %w", err)
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return cur, upd, fmt.Errorf("commit: %w", err)
+	}
+	return cur, upd, nil
 }
 
 // ---------------------------------------------------------------------------

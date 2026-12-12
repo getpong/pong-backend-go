@@ -3,6 +3,10 @@
 // and measures checks/second and DB writes/second.
 //
 // Usage: go run ./bench -monitors=1000 -workers=20 -duration=30s
+//
+// -target-delay makes the echo server sleep before answering, to simulate slow
+// targets: with N workers and delay d, the ideal throughput is N/d checks/s,
+// so the report shows how close the scheduler keeps the workers busy.
 package main
 
 import (
@@ -24,12 +28,14 @@ func main() {
 	monitors := flag.Int("monitors", 500, "number of monitors to create")
 	workers := flag.Int("workers", 20, "number of worker goroutines")
 	duration := flag.Duration("duration", 30*time.Second, "benchmark duration")
+	targetDelay := flag.Duration("target-delay", 0, "delay before the echo server answers (simulates slow targets)")
 	flag.Parse()
 
 	slog.Info("benchmark config",
 		"monitors", *monitors,
 		"workers", *workers,
 		"duration", *duration,
+		"target_delay", *targetDelay,
 	)
 
 	// Create temp database.
@@ -59,6 +65,9 @@ func main() {
 	// Start a local echo server that responds instantly.
 	echoServer := &http.Server{Addr: ":19876"}
 	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		if *targetDelay > 0 {
+			time.Sleep(*targetDelay)
+		}
 		w.WriteHeader(200)
 		w.Write([]byte(`{"status":"ok"}`))
 	})
@@ -147,7 +156,11 @@ func main() {
 	fmt.Printf("Duration:        %s\n", *duration)
 	fmt.Printf("Total checks:    %d\n", endCount)
 	fmt.Printf("Checks/sec:      %.1f\n", checksPerSec)
-	fmt.Printf("DB writes/sec:   %.1f (3x checks: result + status + fails)\n", checksPerSec*3)
+	if *targetDelay > 0 {
+		ideal := float64(*workers) / targetDelay.Seconds()
+		fmt.Printf("Worker usage:    %.0f%% of the %.1f checks/s ideal (workers / target delay)\n", 100*checksPerSec/ideal, ideal)
+	}
+	fmt.Printf("DB writes/sec:   %.1f (2x checks: dispatch mark + result transaction)\n", checksPerSec*2)
 	fmt.Println()
 	fmt.Println("=== Capacity Estimates ===")
 	fmt.Printf("At 1min interval:  %d monitors\n", int(checksPerSec*60))

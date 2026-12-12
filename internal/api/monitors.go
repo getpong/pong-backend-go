@@ -19,6 +19,36 @@ var validMonitorTypes = map[string]bool{
 	"port": true, "dns": true,
 }
 
+// Bounds for monitor timing, enforced on create and update regardless of plan
+// limits. maxTimeoutSecs must match checker.MaxCheckTimeout, which clamps the
+// timeout again at check time for rows stored before this validation existed.
+const (
+	minIntervalSecs     = 1
+	maxIntervalSecs     = 365 * 24 * 60 * 60 // 31536000: one year, e.g. yearly heartbeats
+	minTimeoutSecs      = 1
+	maxTimeoutSecs      = 60
+	defaultIntervalSecs = 300
+	defaultTimeoutSecs  = 5
+)
+
+// validateMonitorTiming checks interval_secs and timeout_secs. Heartbeat
+// monitors do not use the timeout, so it is not validated for them.
+func validateMonitorTiming(monitorType string, intervalSecs, timeoutSecs int) error {
+	if intervalSecs < minIntervalSecs || intervalSecs > maxIntervalSecs {
+		return fmt.Errorf("interval_secs must be between %d and %d", minIntervalSecs, maxIntervalSecs)
+	}
+	if monitorType == "heartbeat" {
+		return nil
+	}
+	if timeoutSecs < minTimeoutSecs || timeoutSecs > maxTimeoutSecs {
+		return fmt.Errorf("timeout_secs must be between %d and %d", minTimeoutSecs, maxTimeoutSecs)
+	}
+	if timeoutSecs > intervalSecs {
+		return fmt.Errorf("timeout_secs (%d) must not exceed interval_secs (%d)", timeoutSecs, intervalSecs)
+	}
+	return nil
+}
+
 var validDnsRecordTypes = map[string]bool{
 	"A": true, "AAAA": true, "MX": true, "TXT": true, "CNAME": true, "NS": true,
 }
@@ -126,9 +156,20 @@ func (h *MonitorHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	intervalSecs := 300
+	intervalSecs := defaultIntervalSecs
 	if req.IntervalSecs != nil {
 		intervalSecs = *req.IntervalSecs
+	}
+	timeoutSecs := defaultTimeoutSecs
+	if req.TimeoutSecs != nil {
+		timeoutSecs = *req.TimeoutSecs
+	} else if intervalSecs >= minIntervalSecs && intervalSecs < timeoutSecs {
+		// Keep the default compatible with very short intervals.
+		timeoutSecs = intervalSecs
+	}
+	if err := validateMonitorTiming(req.Type, intervalSecs, timeoutSecs); err != nil {
+		respondError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 
 	// Plan limit checks.
@@ -148,10 +189,6 @@ func (h *MonitorHandler) Create(w http.ResponseWriter, r *http.Request) {
 			respondError(w, http.StatusForbidden, fmt.Sprintf("minimum interval is %ds on %s plan", limits.MinInterval, plan))
 			return
 		}
-	}
-	timeoutSecs := 5
-	if req.TimeoutSecs != nil {
-		timeoutSecs = *req.TimeoutSecs
 	}
 	expectedStatus := 200
 	if req.ExpectedStatus != nil {
@@ -329,10 +366,24 @@ func (h *MonitorHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Remember the stored timing so that it is only re-validated when the
+	// request actually changes it (see below).
+	storedType, storedInterval, storedTimeout := existing.Type, existing.IntervalSecs, existing.TimeoutSecs
+
 	if req.Name != nil {
 		existing.Name = *req.Name
 	}
 	if req.Type != nil {
+		if !validMonitorTypes[*req.Type] {
+			respondError(w, http.StatusBadRequest, "invalid monitor type")
+			return
+		}
+		// A heartbeat monitor needs a token, which is only generated on create
+		// (UpdateMonitor does not write heartbeat_token).
+		if *req.Type == "heartbeat" && existing.HeartbeatToken == "" {
+			respondError(w, http.StatusBadRequest, "cannot change a monitor to heartbeat type; create a new heartbeat monitor instead")
+			return
+		}
 		existing.Type = *req.Type
 	}
 	if req.Target != nil {
@@ -471,6 +522,26 @@ func (h *MonitorHandler) Update(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		existing.AlertContactIDs = req.AlertContactIDs
+	}
+
+	if existing.Type != "heartbeat" && existing.Target == "" {
+		respondError(w, http.StatusBadRequest, "target is required for this monitor type")
+		return
+	}
+	// When the request changes type, interval or timeout, validate the
+	// resulting values, not only the fields present in the request (e.g.
+	// lowering interval_secs below the stored timeout_secs). Otherwise leave
+	// the stored values alone: a legacy row whose stored timing is now out of
+	// bounds can still be renamed, paused, etc. The checker clamps such
+	// values at run time.
+	timingChanged := existing.Type != storedType ||
+		existing.IntervalSecs != storedInterval ||
+		existing.TimeoutSecs != storedTimeout
+	if timingChanged {
+		if err := validateMonitorTiming(existing.Type, existing.IntervalSecs, existing.TimeoutSecs); err != nil {
+			respondError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 
 	// Plan limit check on interval.
