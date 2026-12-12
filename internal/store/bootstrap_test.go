@@ -54,8 +54,6 @@ func TestBootstrapAdminKeyRejectsInvalid(t *testing.T) {
 		"one char":           "p",
 		"shorter than 8":     "pong_ab",
 		"prefix only":        "pong_",
-		"no prefix":          strings.Repeat("ab12cd34", 6),
-		"wrong case prefix":  "PONG_" + strings.Repeat("ab12cd34", 6),
 		"example mykey":      "pong_mykey",
 		"example upper":      "PONG_MYKEY",
 		"changeme":           "pong_changeme",
@@ -69,14 +67,45 @@ func TestBootstrapAdminKeyRejectsInvalid(t *testing.T) {
 		"space":              "pong_" + strings.Repeat("ab12cd34", 5) + " x",
 		"newline":            testBootstrapKeyA + "\n",
 		"invalid utf8":       "pong_\xff\xfe" + strings.Repeat("ab12cd34", 5),
+		// The denylist check comes before the prefix check, so published
+		// values without the prefix are refused as such in both modes.
+		"bare mykey":           "mykey",
+		"bare changeme":        "CHANGEME",
+		"bare openapi example": "a3f8b2c1d4e5f6a7b8c9d0e1f2a3b4c5",
 	}
-	for name, key := range cases {
-		t.Run(name, func(t *testing.T) {
-			err := s.BootstrapAdminKey(ctx, key)
+	// Keys without the prefix, refused by the rule in their name when the
+	// prefix is optional (no Auth0). With the prefix required they would
+	// fail on the prefix check first, which other tests cover.
+	bareCases := map[string]string{
+		"bare 31 chars":      strings.Repeat("0123456789abcdef", 2)[:31],
+		"bare uniform":       strings.Repeat("a", 48),
+		"bare two symbols":   strings.Repeat("01", 24),
+		"bare seven symbols": strings.Repeat("abcdefg", 7),
+		"bare non-ascii":     strings.Repeat("é", 40),
+		"bare space":         strings.Repeat("ab12cd34", 5) + " x",
+		"bare quote":         `"` + strings.Repeat("ab12cd34", 5) + `"`,
+	}
+	type tcase struct {
+		name          string
+		key           string
+		requirePrefix bool
+	}
+	var all []tcase
+	for _, requirePrefix := range []bool{true, false} {
+		for name, key := range cases {
+			all = append(all, tcase{name, key, requirePrefix})
+		}
+	}
+	for name, key := range bareCases {
+		all = append(all, tcase{name, key, false})
+	}
+	for _, tc := range all {
+		t.Run(fmt.Sprintf("%s/requirePrefix=%v", tc.name, tc.requirePrefix), func(t *testing.T) {
+			err := s.BootstrapAdminKey(ctx, tc.key, tc.requirePrefix)
 			if !errors.Is(err, ErrInvalidBootstrapKey) {
-				t.Fatalf("BootstrapAdminKey(%q) = %v, want ErrInvalidBootstrapKey", key, err)
+				t.Fatalf("BootstrapAdminKey(%q) = %v, want ErrInvalidBootstrapKey", tc.key, err)
 			}
-			if key != "" && len(key) > 6 && strings.Contains(err.Error(), key) {
+			if tc.key != "" && len(tc.key) > 6 && strings.Contains(err.Error(), tc.key) {
 				t.Errorf("error echoes the key: %v", err)
 			}
 		})
@@ -95,11 +124,11 @@ func TestBootstrapAdminKeyValidAndIdempotent(t *testing.T) {
 
 	// Exactly 32 characters after the prefix is the minimum accepted.
 	minKey := "pong_" + strings.Repeat("0123456789abcdef", 2)
-	if err := validateBootstrapKey(minKey); err != nil {
+	if err := validateBootstrapKey(minKey, true); err != nil {
 		t.Fatalf("32-char key rejected: %v", err)
 	}
 
-	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA); err != nil {
+	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA, true); err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}
 	uid, err := s.GetUserIDByAPIKey(ctx, testBootstrapKeyA)
@@ -116,7 +145,7 @@ func TestBootstrapAdminKeyValidAndIdempotent(t *testing.T) {
 	var id1 int64
 	s.db.QueryRow("SELECT id FROM api_keys WHERE name = ?", BootstrapKeyName).Scan(&id1)
 
-	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA); err != nil {
+	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA, true); err != nil {
 		t.Fatalf("second bootstrap: %v", err)
 	}
 	var id2 int64
@@ -135,7 +164,7 @@ func TestBootstrapAdminKeyRotationKeepsOtherKeys(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
 
-	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA); err != nil {
+	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA, true); err != nil {
 		t.Fatalf("bootstrap A: %v", err)
 	}
 	admin := adminUserID(t, s)
@@ -153,7 +182,7 @@ func TestBootstrapAdminKeyRotationKeepsOtherKeys(t *testing.T) {
 		t.Fatalf("insert stale: %v", err)
 	}
 
-	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyB); err != nil {
+	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyB, true); err != nil {
 		t.Fatalf("bootstrap B: %v", err)
 	}
 	if got := bootstrapKeyRows(t, s); len(got) != 1 || got[0] != sha256Hex(testBootstrapKeyB) {
@@ -181,7 +210,7 @@ func TestBootstrapAdminKeyRejectsExistingNonBootstrapKey(t *testing.T) {
 	if _, err := s.CreateAPIKey(ctx, other, "mine", testBootstrapKeyA[:8], sha256Hex(testBootstrapKeyA)); err != nil {
 		t.Fatalf("create api key: %v", err)
 	}
-	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA); !errors.Is(err, ErrInvalidBootstrapKey) {
+	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA, true); !errors.Is(err, ErrInvalidBootstrapKey) {
 		t.Fatalf("reusing another user's key: err = %v", err)
 	}
 	if ok, _ := s.IsAdmin(ctx, other); ok {
@@ -196,7 +225,7 @@ func TestRevokeBootstrapAdminKey(t *testing.T) {
 	if out, err := s.RevokeBootstrapAdminKey(ctx); err != nil || out != (BootstrapOutcome{}) {
 		t.Fatalf("revoke on empty db: outcome %+v err=%v", out, err)
 	}
-	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA); err != nil {
+	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA, true); err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}
 	admin := adminUserID(t, s)
@@ -238,7 +267,7 @@ func TestRevokeBootstrapAdminKey(t *testing.T) {
 	}
 
 	// Setting the variable again re-creates the key.
-	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA); err != nil {
+	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA, true); err != nil {
 		t.Fatalf("re-bootstrap: %v", err)
 	}
 	if _, err := s.GetUserIDByAPIKey(ctx, testBootstrapKeyA); err != nil {
@@ -257,7 +286,7 @@ func TestBootstrapAdminKeyDoesNotPromoteEmailMatch(t *testing.T) {
 		t.Fatalf("ensure user: %v", err)
 	}
 
-	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA); err != nil {
+	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA, true); err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}
 	if ok, _ := s.IsAdmin(ctx, impostor); ok {
@@ -277,7 +306,7 @@ func TestBootstrapAdminKeyDoesNotPromoteEmailMatch(t *testing.T) {
 
 	// Same after the admin exists: a later email collision changes nothing.
 	late, _ := s.EnsureUser(ctx, "auth0|late", "admin")
-	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyB); err != nil {
+	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyB, true); err != nil {
 		t.Fatalf("rotate: %v", err)
 	}
 	if ok, _ := s.IsAdmin(ctx, late); ok {
@@ -291,12 +320,12 @@ func TestBootstrapAdminKeyDoesNotPromoteEmailMatch(t *testing.T) {
 func TestBootstrapAdminKeyRestoresDemotedAdmin(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
-	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA); err != nil {
+	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA, true); err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}
 	admin := adminUserID(t, s)
 	s.db.Exec("UPDATE users SET is_admin = 0 WHERE id = ?", admin)
-	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA); err != nil {
+	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA, true); err != nil {
 		t.Fatalf("bootstrap again: %v", err)
 	}
 	if ok, _ := s.IsAdmin(ctx, admin); !ok {
@@ -378,7 +407,7 @@ func TestBootstrapUpgradeLegacyLocalAdmin(t *testing.T) {
 	}
 
 	// Upgrade, same key: found, nothing duplicated or changed.
-	out, err := s.ApplyBootstrapAdminKey(ctx, testBootstrapKeyA)
+	out, err := s.ApplyBootstrapAdminKey(ctx, testBootstrapKeyA, true)
 	if err != nil {
 		t.Fatalf("upgrade with same key: %v", err)
 	}
@@ -393,7 +422,7 @@ func TestBootstrapUpgradeLegacyLocalAdmin(t *testing.T) {
 	}
 
 	// Rotation revokes the legacy key and keeps the API-created one.
-	out, err = s.ApplyBootstrapAdminKey(ctx, testBootstrapKeyB)
+	out, err = s.ApplyBootstrapAdminKey(ctx, testBootstrapKeyB, true)
 	if err != nil {
 		t.Fatalf("rotate: %v", err)
 	}
@@ -442,7 +471,7 @@ func TestBootstrapUpgradeLegacyEmailAdmin(t *testing.T) {
 				t.Fatalf("create own key: %v", err)
 			}
 
-			out, err := s.ApplyBootstrapAdminKey(ctx, newKey)
+			out, err := s.ApplyBootstrapAdminKey(ctx, newKey, true)
 			if err != nil {
 				t.Fatalf("upgrade: %v", err)
 			}
@@ -477,7 +506,7 @@ func TestBootstrapUpgradeLegacyEmailAdmin(t *testing.T) {
 			}
 
 			// Restarting is a no-op.
-			if out, err := s.ApplyBootstrapAdminKey(ctx, newKey); err != nil || out != (BootstrapOutcome{}) {
+			if out, err := s.ApplyBootstrapAdminKey(ctx, newKey, true); err != nil || out != (BootstrapOutcome{}) {
 				t.Fatalf("restart: outcome %+v err=%v", out, err)
 			}
 		})
@@ -487,7 +516,7 @@ func TestBootstrapUpgradeLegacyEmailAdmin(t *testing.T) {
 func TestBootstrapForeignKeyErrorAfterLegacyCleanup(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
-	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA); err != nil {
+	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA, true); err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}
 	// The admin created a key through the API; reusing its value fails with
@@ -496,7 +525,7 @@ func TestBootstrapForeignKeyErrorAfterLegacyCleanup(t *testing.T) {
 	if _, err := s.CreateAPIKey(ctx, adminUserID(t, s), "ci", ci[:8], sha256Hex(ci)); err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	err := s.BootstrapAdminKey(ctx, ci)
+	err := s.BootstrapAdminKey(ctx, ci, true)
 	if !errors.Is(err, ErrInvalidBootstrapKey) || !strings.Contains(err.Error(), "/api/v1/api-keys") {
 		t.Fatalf("err = %v", err)
 	}
@@ -575,7 +604,7 @@ func startup(ctx context.Context, s *SQLiteStore, adminAPIKey string) error {
 		return err
 	}
 	if adminAPIKey != "" {
-		_, err := s.ApplyBootstrapAdminKey(ctx, adminAPIKey)
+		_, err := s.ApplyBootstrapAdminKey(ctx, adminAPIKey, true)
 		return err
 	}
 	_, err := s.RevokeBootstrapAdminKey(ctx)
@@ -642,7 +671,7 @@ func TestCountAdminNonBootstrapKeys(t *testing.T) {
 	if n, err := s.CountAdminNonBootstrapKeys(ctx); err != nil || n != 0 {
 		t.Fatalf("empty db: n=%d err=%v", n, err)
 	}
-	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA); err != nil {
+	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA, true); err != nil {
 		t.Fatal(err)
 	}
 	if n, _ := s.CountAdminNonBootstrapKeys(ctx); n != 0 {
@@ -662,7 +691,7 @@ func TestCountAdminNonBootstrapKeys(t *testing.T) {
 	if n, _ := s.CountAdminNonBootstrapKeys(ctx); n != 2 {
 		t.Fatalf("n=%d, want 2", n)
 	}
-	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyB); err != nil {
+	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyB, true); err != nil {
 		t.Fatal(err)
 	}
 	if n, _ := s.CountAdminNonBootstrapKeys(ctx); n != 2 {
@@ -742,7 +771,7 @@ func TestRetryBootstrapTx(t *testing.T) {
 	}
 
 	// The connection is usable afterwards (no transaction left open).
-	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA); err != nil {
+	if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA, true); err != nil {
 		t.Fatalf("bootstrap after failed transactions: %v", err)
 	}
 }
@@ -770,7 +799,7 @@ func TestRunImmediateTxPanic(t *testing.T) {
 	// Well under busy_timeout (5s): a held lock would make this time out.
 	wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	if err := s.BootstrapAdminKey(wctx, testBootstrapKeyA); err != nil {
+	if err := s.BootstrapAdminKey(wctx, testBootstrapKeyA, true); err != nil {
 		t.Fatalf("write after panic: %v", err)
 	}
 	if _, err := s.db.ExecContext(wctx, "INSERT INTO users (oauth_sub, email) VALUES ('t|after', '')"); err != nil {
@@ -825,5 +854,149 @@ func TestBootstrapConcurrentInstances(t *testing.T) {
 		if got := bootstrapKeyRows(t, s); len(got) != 1 {
 			t.Fatalf("bootstrap rows = %d", len(got))
 		}
+	}
+}
+
+// Keys without the "pong_" prefix: accepted only when the prefix is not
+// required (no Auth0).
+const (
+	testBareKeyA = "3f9c1e7a5b2d4c6e8f0a1b3c5d7e9f1a2b4c6d8e0f1a3b5c" // 48 hex
+	testBareKeyB = "Zq7-Lm2.Xv9~Rt4+Yp8/Kd3=Wn6_Hs1Bc5Fg0Jk"
+)
+
+func TestBootstrapBareKeyWithoutAuth0(t *testing.T) {
+	for _, key := range []string{
+		testBareKeyA,
+		testBareKeyB,
+		strings.Repeat("0123456789abcdef", 2),   // exactly 32 characters
+		"PONG_" + strings.Repeat("ab12cd34", 6), // wrong-case prefix is a bare key
+	} {
+		s := newTestStore(t)
+		ctx := context.Background()
+		if err := s.BootstrapAdminKey(ctx, key, false); err != nil {
+			t.Fatalf("bare key of %d chars refused without Auth0: %v", len(key), err)
+		}
+		uid, err := s.GetUserIDByAPIKey(ctx, key)
+		if err != nil {
+			t.Fatalf("lookup bare bootstrap key: %v", err)
+		}
+		if uid != adminUserID(t, s) {
+			t.Fatalf("key maps to user %d, want admin", uid)
+		}
+		if ok, _ := s.IsAdmin(ctx, uid); !ok {
+			t.Fatal("bootstrap user is not admin")
+		}
+		// Idempotent.
+		if out, err := s.ApplyBootstrapAdminKey(ctx, key, false); err != nil || out != (BootstrapOutcome{}) {
+			t.Fatalf("restart: outcome %+v err=%v", out, err)
+		}
+	}
+}
+
+func TestBootstrapBareKeyRefusedWithAuth0(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	for _, key := range []string{testBareKeyA, testBareKeyB, "PONG_" + strings.Repeat("ab12cd34", 6)} {
+		err := s.BootstrapAdminKey(ctx, key, true)
+		if !errors.Is(err, ErrInvalidBootstrapKey) {
+			t.Fatalf("err = %v, want ErrInvalidBootstrapKey", err)
+		}
+		if !strings.Contains(err.Error(), `must start with "pong_"`) || !strings.Contains(err.Error(), "Auth0") {
+			t.Errorf("error does not explain the Auth0 rule: %v", err)
+		}
+		if strings.Contains(err.Error(), key) {
+			t.Errorf("error echoes the key: %v", err)
+		}
+	}
+	var users, keys int
+	s.db.QueryRow("SELECT COUNT(*) FROM users").Scan(&users)
+	s.db.QueryRow("SELECT COUNT(*) FROM api_keys").Scan(&keys)
+	if users != 0 || keys != 0 {
+		t.Fatalf("refused keys changed the database: users=%d keys=%d", users, keys)
+	}
+}
+
+func TestBootstrapPrefixedKeyBothModes(t *testing.T) {
+	for _, requirePrefix := range []bool{true, false} {
+		s := newTestStore(t)
+		ctx := context.Background()
+		if err := s.BootstrapAdminKey(ctx, testBootstrapKeyA, requirePrefix); err != nil {
+			t.Fatalf("requirePrefix=%v: %v", requirePrefix, err)
+		}
+		if !keyValid(s, testBootstrapKeyA) {
+			t.Fatalf("requirePrefix=%v: key does not work", requirePrefix)
+		}
+		var prefix string
+		s.db.QueryRow("SELECT prefix FROM api_keys WHERE name = ?", BootstrapKeyName).Scan(&prefix)
+		if prefix != testBootstrapKeyA[:8] {
+			t.Fatalf("display prefix = %q, want %q", prefix, testBootstrapKeyA[:8])
+		}
+	}
+}
+
+func TestBootstrapBareKeyDisplayPrefix(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if err := s.BootstrapAdminKey(ctx, testBareKeyA, false); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	keys, err := s.ListAPIKeys(ctx, adminUserID(t, s))
+	if err != nil || len(keys) != 1 {
+		t.Fatalf("list: %v %v", keys, err)
+	}
+	// Same length as for prefixed keys, and it must stay the lookup prefix.
+	if keys[0].Prefix != testBareKeyA[:apiKeyLookupPrefixLen] {
+		t.Fatalf("display prefix = %q, want the first %d characters", keys[0].Prefix, apiKeyLookupPrefixLen)
+	}
+}
+
+func TestBootstrapRotateBareAndPrefixed(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	steps := []string{testBareKeyA, testBootstrapKeyA, testBareKeyB, testBareKeyA}
+	for i, key := range steps {
+		out, err := s.ApplyBootstrapAdminKey(ctx, key, false)
+		if err != nil {
+			t.Fatalf("step %d: %v", i, err)
+		}
+		wantRevoked := int64(1)
+		if i == 0 {
+			wantRevoked = 0
+		}
+		if !out.Created || out.Revoked != wantRevoked {
+			t.Fatalf("step %d: outcome %+v", i, out)
+		}
+		if !keyValid(s, key) {
+			t.Fatalf("step %d: new key does not work", i)
+		}
+		if i > 0 && keyValid(s, steps[i-1]) {
+			t.Fatalf("step %d: previous key still works", i)
+		}
+		if n := len(bootstrapKeyRows(t, s)); n != 1 {
+			t.Fatalf("step %d: %d bootstrap rows", i, n)
+		}
+	}
+}
+
+// A deployment that ran without Auth0 with a bare key and then enables
+// Auth0 must fail at startup with the prefix error, not keep a key that the
+// Auth0 middleware can never accept.
+func TestBootstrapBareKeyThenAuth0Enabled(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if err := s.BootstrapAdminKey(ctx, testBareKeyA, false); err != nil {
+		t.Fatalf("bootstrap without Auth0: %v", err)
+	}
+	err := s.BootstrapAdminKey(ctx, testBareKeyA, true)
+	if !errors.Is(err, ErrInvalidBootstrapKey) || !strings.Contains(err.Error(), "Auth0") {
+		t.Fatalf("err = %v, want the Auth0 prefix error", err)
+	}
+	// Switching to a prefixed key fixes it and revokes the bare one.
+	out, err := s.ApplyBootstrapAdminKey(ctx, testBootstrapKeyA, true)
+	if err != nil || !out.Created || out.Revoked != 1 {
+		t.Fatalf("rotate to prefixed: outcome %+v err=%v", out, err)
+	}
+	if keyValid(s, testBareKeyA) || !keyValid(s, testBootstrapKeyA) {
+		t.Fatal("rotation did not replace the bare key")
 	}
 }

@@ -207,7 +207,12 @@ func applyAdminKeyHousekeeping(ctx context.Context, db *store.SQLiteStore, cfg *
 
 	var out store.BootstrapOutcome
 	if cfg.AdminAPIKey != "" {
-		if out, err = db.ApplyBootstrapAdminKey(ctx, cfg.AdminAPIKey); err != nil {
+		// The "pong_" prefix is required exactly when the router installs
+		// Auth0Middleware (cfg.Auth0Enabled), which treats only "pong_" bearer
+		// tokens as API keys. A partial Auth0 configuration runs with
+		// APIKeyOnlyMiddleware, so the prefix is optional there too; enabling
+		// Auth0 later with a key without the prefix stops the start here.
+		if out, err = db.ApplyBootstrapAdminKey(ctx, cfg.AdminAPIKey, cfg.Auth0Enabled()); err != nil {
 			return err
 		}
 		if n := out.Revoked - out.LegacyRevoked; n > 0 {

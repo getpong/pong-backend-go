@@ -6,7 +6,7 @@ Uptime/health monitoring REST API built in Go.
 
 - Go 1.25, stdlib `net/http` router (Go 1.22+ pattern matching)
 - SQLite via `modernc.org/sqlite` (pure Go, no CGO)
-- Auth0 RS256 JWT validation + API key auth (`pong_` prefix, Bearer token)
+- Auth0 RS256 JWT validation + API key auth (`pong_` prefix, Bearer token; `ADMIN_API_KEY` may omit the prefix when Auth0 is not enabled)
 - No ORM — raw SQL queries in `internal/store/`
 
 ## Monitor Types
@@ -57,7 +57,7 @@ Routes are defined in `internal/api/router.go`.
 ## Key Design Decisions
 
 - Auth is handled by Auth0; the API only validates tokens via JWKS
-- API key auth supported alongside JWT (keys use `pong_` prefix, sent as Bearer tokens)
+- API key auth supported alongside JWT (keys use `pong_` prefix, sent as Bearer tokens; exception: `ADMIN_API_KEY` may omit it when Auth0 is not enabled)
 - Users are auto-provisioned on first authenticated request (from `sub` claim)
 - Admin role: users with `admin` role get access to `/api/v1/admin/` endpoints
 - Alerts fire on state transitions only (up->down, down->up), not on every check
@@ -89,7 +89,7 @@ Routes are defined in `internal/api/router.go`.
 
 - `AUTH0_DOMAIN` — Auth0 tenant (required unless ADMIN_API_KEY is set)
 - `AUTH0_AUDIENCE` — Auth0 API identifier
-- `ADMIN_API_KEY` — bootstrap admin API key (enables API-key-only mode); `pong_` + >= 32 random chars, published examples refused. At every start `main.go` purges published example keys, applies (rotates) or, when unset, revokes the bootstrap key, and warns about remaining admin API keys and other admin users
+- `ADMIN_API_KEY` — bootstrap admin API key (enables API-key-only mode); >= 32 random chars (counted after `pong_` if present); the `pong_` prefix is required only when Auth0 is enabled (`cfg.Auth0Enabled()`, the condition that selects `Auth0Middleware`, which routes only `pong_` bearers to the API-key lookup), recommended otherwise; published examples (with or without the prefix) refused. At every start `main.go` purges published example keys, applies (rotates) or, when unset, revokes the bootstrap key, and warns about remaining admin API keys and other admin users
 - `BASE_URL` (default: `http://localhost:8080`) — public URL for email verification links
 - `DATABASE_PATH` (default: `data/ghm.db`)
 - `PORT` (default: `8080`)

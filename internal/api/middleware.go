@@ -177,7 +177,9 @@ func (c *jwtClaims) hasAudience(aud string) bool {
 	return false
 }
 
-// APIKeyOnlyMiddleware validates only API keys (pong_ prefix). Used when Auth0 is not configured.
+// APIKeyOnlyMiddleware validates only API keys. Used when Auth0 is not enabled.
+// It looks up any bearer token, so an ADMIN_API_KEY without the "pong_" prefix
+// works here (unlike with Auth0Middleware).
 func APIKeyOnlyMiddleware(akValidator APIKeyValidator) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

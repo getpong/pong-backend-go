@@ -17,10 +17,11 @@ services:
       # ADMIN_API_KEY=pong_... line in .env next to this file (replace that line
       # to rotate; do not append a second one):
       #   grep -q '^ADMIN_API_KEY=' .env 2>/dev/null || echo "ADMIN_API_KEY=pong_$(openssl rand -hex 24)" >> .env
-      # It must start with pong_ followed by at least 32 random characters. A
-      # value exported in the shell overrides .env. Removing it does not work
-      # without Auth0; see "Admin API key" in README.md.
-      - ADMIN_API_KEY=${ADMIN_API_KEY:?set ADMIN_API_KEY to pong_ followed by the output of openssl rand -hex 24}
+      # It needs at least 32 random characters; the pong_ prefix is required
+      # with Auth0 and recommended otherwise. A value exported in the shell
+      # overrides .env. Removing it does not work without Auth0; see
+      # "Admin API key" in README.md.
+      - ADMIN_API_KEY=${ADMIN_API_KEY:?set ADMIN_API_KEY to pong_ followed by the output of openssl rand -hex 24 (the pong_ prefix is required with Auth0, recommended otherwise)}
     restart: unless-stopped
 
 volumes:

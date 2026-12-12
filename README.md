@@ -73,7 +73,11 @@ Full API documentation: [docs.getpong.dev](https://docs.getpong.dev)
 echo "pong_$(openssl rand -hex 24)"
 ```
 
-The server refuses to start if the key does not start with `pong_`, has fewer than 32 characters after the prefix, contains characters other than `A-Z a-z 0-9 - . _ ~ + / =`, is not random-looking, is a value published in documentation (such as `pong_mykey`, or `pong_<output of openssl rand -hex 24>`, a placeholder that never works), or is identical to an API key already created through `/api/v1/api-keys`.
+The `pong_` prefix is required when Auth0 is configured (`AUTH0_DOMAIN` and `AUTH0_AUDIENCE` both set): with Auth0, only bearer tokens starting with `pong_` are treated as API keys, and anything else is parsed as an Auth0 token and refused. Without Auth0 (API-key-only mode, including when only one of the two Auth0 variables is set) the prefix is optional but recommended, so the same key keeps working if you enable Auth0 later.
+
+The server refuses to start if the key lacks the `pong_` prefix while Auth0 is configured (also when you enable Auth0 on a deployment that used a key without the prefix: generate a new key and restart), has fewer than 32 characters (counted after `pong_` when the key has the prefix, on the whole key otherwise), contains characters other than `A-Z a-z 0-9 - . _ ~ + / =`, is not random-looking, is a value published in documentation, with or without the prefix (such as `pong_mykey`, or `pong_<output of openssl rand -hex 24>`, a placeholder that never works), or is identical to an API key already created through `/api/v1/api-keys`.
+
+The first 8 characters of every API key are stored in clear (they are the lookup prefix) and shown in the key list (`GET /api/v1/api-keys`, field `prefix`). For a `pong_` key that is `pong_` plus 3 characters of the secret; for an `ADMIN_API_KEY` without `pong_` all 8 are part of the secret, one more reason to prefer the `pong_` form.
 
 The bootstrap key is stored in the database as the key named "Admin Bootstrap Key" of the local admin user; that name is reserved and `POST /api/v1/api-keys` refuses it. At every start the server:
 
@@ -110,6 +114,7 @@ The bootstrap key is stored in the database as the key named "Admin Bootstrap Ke
   ```
 
 - The Docker Compose file now publishes the port on `127.0.0.1` only and requires `ADMIN_API_KEY` (it no longer has a default).
+- Without Auth0, `ADMIN_API_KEY` no longer needs the `pong_` prefix (the other rules still apply, counted on the whole key). With Auth0 configured the prefix is still required.
 
 The examples below publish the port on `127.0.0.1` only. To make the API reachable from other machines, put a TLS reverse proxy (nginx, Caddy, Traefik) in front of it rather than publishing the port on all interfaces.
 
@@ -224,7 +229,7 @@ The HTTP server also closes connections that do not send their request headers w
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `ADMIN_API_KEY` | — | Bootstrap admin API key (enables API-key-only mode); `pong_` + at least 32 random characters, see [Admin API key](#admin-api-key) |
+| `ADMIN_API_KEY` | — | Bootstrap admin API key (enables API-key-only mode); at least 32 random characters, `pong_` prefix required with Auth0 and recommended otherwise (`echo "pong_$(openssl rand -hex 24)"`), see [Admin API key](#admin-api-key) |
 | `AUTH0_DOMAIN` | — | Auth0 tenant domain (for hosted service) |
 | `AUTH0_AUDIENCE` | — | Auth0 API identifier |
 | `BASE_URL` | `http://localhost:8080` | Public URL for email verification links |
