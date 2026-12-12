@@ -630,7 +630,13 @@ func (s *SQLiteStore) GetDueMonitors(ctx context.Context) ([]model.Monitor, erro
 						OR last_checked_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-' || interval_secs || ' seconds')))
 				OR (type = 'heartbeat'
 					AND heartbeat_last_ping IS NOT NULL
-					AND heartbeat_last_ping <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-' || interval_secs || ' seconds'))
+					AND heartbeat_last_ping <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-' || interval_secs || ' seconds')
+					-- Overdue. Evaluate it once when it becomes overdue (not yet
+					-- checked since last_ping + interval), then at most once per
+					-- interval while it stays overdue.
+					AND (last_checked_at IS NULL
+						OR last_checked_at < strftime('%Y-%m-%dT%H:%M:%SZ', heartbeat_last_ping, '+' || interval_secs || ' seconds')
+						OR last_checked_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-' || interval_secs || ' seconds')))
 			)`,
 	)
 	if err != nil {
