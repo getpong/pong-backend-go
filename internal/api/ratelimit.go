@@ -218,9 +218,17 @@ func keyGlobal(*http.Request, string) string { return "" }
 type rateExtra struct {
 	// owner identifies the account owning the looked-up resource.
 	owner string
+	// user identifies the authenticated account making the request.
+	user string
+	// contact identifies the alert contact the request acts on.
+	contact string
 }
 
 func keyByOwner(e rateExtra) string { return e.owner }
+
+func keyByUser(e rateExtra) string { return e.user }
+
+func keyByContact(e rateExtra) string { return e.contact }
 
 // denyFunc writes the over-limit response.
 type denyFunc func(w http.ResponseWriter, retryAfter time.Duration)

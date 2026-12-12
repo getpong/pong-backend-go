@@ -180,6 +180,24 @@ Monitors and webhook/Slack alert contacts make the server connect to addresses c
 
 Switching an existing installation to strict does not change stored data: monitors and contacts that already point at private addresses stay, but their checks report `destination not allowed` (the monitor goes down and alerts fire) and alerts to such webhook/Slack contacts fail. They can still be renamed; changing their target requires an allowed one. Point them at public addresses, delete them, or set `ALLOW_PRIVATE_TARGETS=true` if every user is trusted.
 
+### Email contacts and verification
+
+When verification is required, a new email alert contact (or a contact whose address or type changes to email) receives nothing until its address is confirmed:
+
+- Default: **required** when `AUTH0_DOMAIN` or `AUTH0_AUDIENCE` is set and SMTP is configured (`SMTP_HOST`); **not required** in pure API-key-only (self-hosted) mode or without SMTP. `REQUIRE_EMAIL_VERIFICATION=true`/`false` overrides it; any other value stops startup. The startup log line `email verification policy` shows the result and why. If verification is required while SMTP is not configured, the server warns at startup: contacts can be created but stay unverified, and Resend answers `503` instead of claiming an email was sent.
+- The server emails a link (valid for 72 hours, single use). Opening it shows a confirmation page naming the service; only pressing its button (a `POST` to the same URL) verifies the address, so mail security scanners that fetch links do not verify anything. Malformed or expired links answer `404` when opened; unknown or already-used links show the confirmation page and answer `404` when confirmed. A link verifies only the address it was sent to: earlier links work only while the contact's address is the one they were sent to. Renaming a contact keeps its pending link.
+- Limits: the test button allows 3 tests per contact then 1 per 20 seconds, and 10 per user then 1 per 6 minutes; an unverified email contact cannot be tested. Verification emails (new contact, address change, Resend) share a per-user budget of 5, then 1 per 12 minutes; Resend is also limited to 1 per minute per contact. A user can hold at most 10 unverified email contacts (enforced atomically with the insert or update); verify or delete some to add more.
+- Addresses must be a single plain address (no display name), ASCII only (enter an internationalised domain in its `xn--` form) and use a domain name: `user@[192.0.2.1]` and IP-address domains are refused. When private targets are refused (see above), internal-only domains (`localhost`, single-label names, `.local`, `.internal`, ...) are refused too, when saving, and when sending alerts, test emails and verification emails.
+- Contacts created while verification was off stay verified when it is turned on; only new or changed addresses need confirmation. With verification off, saving a contact marks it verified.
+
+Upgrading:
+
+- On Auth0 deployments with SMTP configured, verification is now on by default (set `REQUIRE_EMAIL_VERIFICATION=false` to keep the old behaviour).
+- `REQUIRE_EMAIL_VERIFICATION` accepts only boolean values (`true`, `false`, `1`, `0`, ...); anything else stops startup (before, any value other than `true` meant off).
+- With `SMTP_HOST` set, `SMTP_FROM` and `SMTP_FROM_NOREPLY` must each be one address with an optional display name (`alerts@example.com` or `Pong <alerts@example.com>`), otherwise the server does not start. If `SMTP_FROM` is not set (earlier versions then sent mail with an empty sender), the server uses `SMTP_USER` when it is an email address, otherwise `pong@` and the `BASE_URL` host name, and warns at startup: set `SMTP_FROM` explicitly.
+- Verification links mailed before the upgrade no longer work (they are not bound to an address): users press Resend. The database migration `006_alert_contact_verify_address.sql` adds the column for this and runs automatically.
+- Existing email contacts whose address is no longer accepted (display-name forms, IP or bracketed domains, non-ASCII addresses and, when private destinations are refused, internal domains) are no longer sent alerts; the failure is logged on the server, and the alert log still records the alert as sent.
+
 ### Behind a reverse proxy: client address and rate limits
 
 Public endpoints are rate limited per client address:
@@ -187,9 +205,11 @@ Public endpoints are rate limited per client address:
 - `POST /api/v1/waitlist`
 - `GET`/`POST /api/v1/heartbeat/{token}` (per client, then per monitor, plus a limit on wrong `X-Secret` guesses)
 - `GET`/`POST /status/{token}` (page views, and password attempts per client, per page, per account and overall)
-- `GET /verify-email/{token}`
+- `GET`/`POST /verify-email/{token}` (confirmation page and confirmation, one shared limit per client)
 
-Over the limit the server answers `429 Too Many Requests` with a `Retry-After` header (seconds). Every request body is capped at 1 MiB (`413` above that).
+Some authenticated endpoints that make the server send email or requests on a user's behalf are limited per user and per contact rather than per client address (see [Email contacts and verification](#email-contacts-and-verification) for the numbers): `POST /api/v1/alert-contacts/{id}/test`, `POST /api/v1/alert-contacts/{id}/resend`, and creating or changing the address of an email contact.
+
+Over the limit the server answers `429 Too Many Requests` with a `Retry-After` header (seconds), which cross-origin browser clients can read (`Access-Control-Expose-Headers: Retry-After`). Every request body is capped at 1 MiB (`413` above that).
 
 By default the client address is the address of the TCP connection, because any client can forge forwarding headers. Behind a reverse proxy that address is the proxy's, so **every client shares one bucket** and a single busy client can get everyone limited. Tell the server how to find the real client, using exactly one of:
 
@@ -217,10 +237,10 @@ The HTTP server also closes connections that do not send their request headers w
 | `SMTP_PORT` | — | SMTP port (typically 587) |
 | `SMTP_USER` | — | SMTP username |
 | `SMTP_PASS` | — | SMTP password |
-| `SMTP_FROM` | — | Sender address for alerts |
-| `SMTP_FROM_NOREPLY` | — | Sender for verification emails |
+| `SMTP_FROM` | `SMTP_USER` if an email address, else `pong@<BASE_URL host>` (with a warning) | Sender for alerts: one address, optional display name; invalid values stop startup when `SMTP_HOST` is set |
+| `SMTP_FROM_NOREPLY` | `SMTP_FROM` | Sender for verification emails; same format and check |
 | `ENFORCE_PLAN_LIMITS` | `false` | Enable plan-based resource limits |
-| `REQUIRE_EMAIL_VERIFICATION` | `false` | Require email contacts to verify before receiving alerts |
+| `REQUIRE_EMAIL_VERIFICATION` | `true` if `AUTH0_DOMAIN` or `AUTH0_AUDIENCE` is set and `SMTP_HOST` is set, otherwise `false` | Require new email contacts to confirm their address before receiving alerts, see [Email contacts and verification](#email-contacts-and-verification); invalid (non-boolean) values stop startup |
 | `ENCRYPTION_KEY` | — | 64-char hex key for encrypting monitor credentials (required for HTTP auth) |
 | `ALLOW_PRIVATE_TARGETS` | `true` without Auth0, `false` if `AUTH0_DOMAIN` or `AUTH0_AUDIENCE` is set | Let monitors and webhook/Slack contacts reach private and other non-public addresses, see [Outbound destinations](#outbound-destinations-ssrf-protection) |
 | `BLOCKED_TARGET_CIDRS` | — | Comma-separated CIDRs or IPs refused in addition to the built-in list (only when private targets are refused); invalid values stop startup |

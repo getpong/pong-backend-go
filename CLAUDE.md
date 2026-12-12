@@ -43,7 +43,7 @@ Routes are defined in `internal/api/router.go`.
 - `/api/v1/api-keys` — API key management (`pong_` prefixed keys; name "Admin Bootstrap Key" is reserved)
 - `/api/v1/status-pages` — status page CRUD
 - `/api/v1/admin/` — admin-only: stats, users, plan management, waitlist
-- Public, rate limited per client (429 + Retry-After): `POST /api/v1/waitlist`, `GET|POST /api/v1/heartbeat/{token}`, `GET|POST /status/{token}` (public status page, password form), `GET /verify-email/{token}`
+- Public, rate limited per client (429 + Retry-After): `POST /api/v1/waitlist`, `GET|POST /api/v1/heartbeat/{token}`, `GET|POST /status/{token}` (public status page, password form), `GET|POST /verify-email/{token}` (GET renders `templates/verify_confirm.html` and changes nothing; only the POST verifies)
 - Every request body is capped at 1 MiB (413)
 
 ## Commands
@@ -62,7 +62,7 @@ Routes are defined in `internal/api/router.go`.
 - Admin role: users with `admin` role get access to `/api/v1/admin/` endpoints
 - Alerts fire on state transitions only (up->down, down->up), not on every check
 - Confirmation count: N consecutive failures required before marking a monitor as down
-- Alert contacts require email verification before alerts are sent
+- Alert contacts require email verification before alerts are sent (when `RequireEmailVerification()`). Tokens are stored hashed and bound to the address they were mailed to (`alert_contacts.verify_address`, migration 006): `VerifyAlertContact` only verifies while `value = verify_address`; `ResendVerification` is one `UPDATE ... RETURNING`; the cap of 10 unverified email contacts is enforced inside the insert/update statement. Email recipients: ASCII, no domain literals/IP domains; internal-only domains refused when strict (`alerter.CheckRecipientPolicy`)
 - Scheduler uses a tick-based design (1s tick, queries DB for due monitors)
 - Worker pool is bounded (default 20 workers, buffered channel)
 - Post-check writes are batched in a single transaction (insert result + update monitor status/fails)
@@ -97,12 +97,12 @@ Routes are defined in `internal/api/router.go`.
 - `CHECK_TICK_SECONDS` (default: `1`)
 - `RETENTION_DAYS` (default: `90`) — how long to keep check results and alert logs
 - `ENFORCE_PLAN_LIMITS` (default: `false`) — enable plan-based resource limits
-- `REQUIRE_EMAIL_VERIFICATION` (default: `false`) — require email contacts to verify before receiving alerts
+- `REQUIRE_EMAIL_VERIFICATION` (`true`/`false`, invalid values stop startup; default: `true` when `AUTH0_DOMAIN` or `AUTH0_AUDIENCE` is set and `SMTP_HOST` is set, else `false`) — require new email contacts to confirm before receiving alerts. Policy logged at startup (`cfg.RequireEmailVerification()`, `EmailVerificationReason()`)
 - `ALLOW_PRIVATE_TARGETS` (`true`/`false`; default: `false` when `AUTH0_DOMAIN` or `AUTH0_AUDIENCE` is set, even partially; `true` only in pure API-key-only mode) — allow monitors and webhook/Slack contacts to reach private, loopback, link-local and other non-public addresses
 - `TENANT_DNS_RESOLVERS` (default: unset = system resolver) — comma-separated resolver IPs (`ip` or `ip:port`, port 53 by default) used for every tenant-driven name resolution; must be public when private targets are not allowed; invalid values stop startup. Recommended when the server's own resolver is internal
 - `BLOCKED_TARGET_CIDRS` (default: unset) — comma-separated CIDR prefixes (or single IPs) refused, when private targets are not allowed, in addition to the built-in list (e.g. internal services on public-range addresses); invalid values stop startup
 - `ENCRYPTION_KEY` — 64-char hex key for AES-256-GCM encryption of monitor credentials (required for HTTP auth)
-- `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` — for email alerts
+- `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` — for email alerts; with `SMTP_HOST` set, `SMTP_FROM`/`SMTP_FROM_NOREPLY` must parse as one address (else startup fails); unset `SMTP_FROM` falls back to `SMTP_USER` (if an address) or `pong@<BASE_URL host>` with a warning
 - `SMTP_FROM_NOREPLY` — noreply sender address for verification emails
 - `TRUSTED_PROXY_HEADER` (default: unset) — single-value header with the client address set by the reverse proxy (e.g. `CF-Connecting-IP`, `X-Real-IP`); used for rate-limit buckets; wins over hops
 - `TRUSTED_PROXY_HOPS` (default: `0` = use the connection address) — number of trusted proxies appending to `X-Forwarded-For`; behind a proxy with neither set, all clients share one bucket

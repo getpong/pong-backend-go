@@ -1,33 +1,40 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"net/mail"
 	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
+	"strings"
 
 	"github.com/getpong/pong-backend-go/internal/netguard"
 )
 
 type Config struct {
-	Port             string
-	DatabasePath     string
-	Auth0Domain      string
-	Auth0Audience    string
-	AdminAPIKey      string
-	BaseURL          string
-	SMTPHost         string
-	SMTPPort         string
-	SMTPUser         string
-	SMTPPass         string
-	SMTPFrom         string
-	SMTPFromNoreply  string
+	Port              string
+	DatabasePath      string
+	Auth0Domain       string
+	Auth0Audience     string
+	AdminAPIKey       string
+	BaseURL           string
+	SMTPHost          string
+	SMTPPort          string
+	SMTPUser          string
+	SMTPPass          string
+	SMTPFrom          string
+	SMTPFromNoreply   string
 	WorkerCount       int
 	CheckTickSeconds  int
 	RetentionDays     int
-	EnforcePlanLimits        bool
-	RequireEmailVerification bool
-	EncryptionKey            string
+	EnforcePlanLimits bool
+	// RequireEmailVerificationOverride is REQUIRE_EMAIL_VERIFICATION when
+	// set (nil otherwise); use RequireEmailVerification for the effective
+	// policy.
+	RequireEmailVerificationOverride *bool
+	EncryptionKey                    string
 	// AllowPrivateTargetsOverride is ALLOW_PRIVATE_TARGETS when set (nil
 	// otherwise); use AllowPrivateTargets for the effective policy.
 	AllowPrivateTargetsOverride *bool
@@ -44,27 +51,37 @@ type Config struct {
 	// TrustedProxyHops is the number of trusted proxies appending to
 	// X-Forwarded-For. 0 (default) ignores forwarding headers.
 	TrustedProxyHops int
+	// SMTPFromDefaulted is true when SMTP_HOST is set without SMTP_FROM and
+	// SMTPFrom holds the fallback sender (see resolveSMTPSenders).
+	SMTPFromDefaulted bool
 }
 
 func Load() (*Config, error) {
 	cfg := &Config{
-		Port:             envOrDefault("PORT", "8080"),
-		DatabasePath:     envOrDefault("DATABASE_PATH", "data/ghm.db"),
-		Auth0Domain:      os.Getenv("AUTH0_DOMAIN"),
-		Auth0Audience:    os.Getenv("AUTH0_AUDIENCE"),
-		AdminAPIKey:      os.Getenv("ADMIN_API_KEY"),
-		BaseURL:          envOrDefault("BASE_URL", "http://localhost:8080"),
-		SMTPHost:         os.Getenv("SMTP_HOST"),
-		SMTPPort:         os.Getenv("SMTP_PORT"),
-		SMTPUser:         os.Getenv("SMTP_USER"),
-		SMTPPass:         os.Getenv("SMTP_PASS"),
-		SMTPFrom:         os.Getenv("SMTP_FROM"),
-		SMTPFromNoreply:  os.Getenv("SMTP_FROM_NOREPLY"),
+		Port:              envOrDefault("PORT", "8080"),
+		DatabasePath:      envOrDefault("DATABASE_PATH", "data/ghm.db"),
+		Auth0Domain:       os.Getenv("AUTH0_DOMAIN"),
+		Auth0Audience:     os.Getenv("AUTH0_AUDIENCE"),
+		AdminAPIKey:       os.Getenv("ADMIN_API_KEY"),
+		BaseURL:           envOrDefault("BASE_URL", "http://localhost:8080"),
+		SMTPHost:          os.Getenv("SMTP_HOST"),
+		SMTPPort:          os.Getenv("SMTP_PORT"),
+		SMTPUser:          os.Getenv("SMTP_USER"),
+		SMTPPass:          os.Getenv("SMTP_PASS"),
+		SMTPFrom:          os.Getenv("SMTP_FROM"),
+		SMTPFromNoreply:   os.Getenv("SMTP_FROM_NOREPLY"),
 		WorkerCount:       20,
 		CheckTickSeconds:  1,
 		RetentionDays:     90,
-		EnforcePlanLimits:        os.Getenv("ENFORCE_PLAN_LIMITS") == "true",
-		RequireEmailVerification: os.Getenv("REQUIRE_EMAIL_VERIFICATION") == "true",
+		EnforcePlanLimits: os.Getenv("ENFORCE_PLAN_LIMITS") == "true",
+	}
+
+	if v := os.Getenv("REQUIRE_EMAIL_VERIFICATION"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid REQUIRE_EMAIL_VERIFICATION %q: must be true or false", v)
+		}
+		cfg.RequireEmailVerificationOverride = &b
 	}
 
 	if v := os.Getenv("ENCRYPTION_KEY"); v != "" {
@@ -77,6 +94,10 @@ func Load() (*Config, error) {
 	// Auth0 is optional if ADMIN_API_KEY is set (API-key-only mode).
 	if cfg.Auth0Domain == "" && cfg.AdminAPIKey == "" {
 		return nil, fmt.Errorf("either AUTH0_DOMAIN or ADMIN_API_KEY must be set")
+	}
+
+	if err := cfg.resolveSMTPSenders(); err != nil {
+		return nil, err
 	}
 
 	if v := os.Getenv("WORKER_COUNT"); v != "" {
@@ -204,6 +225,110 @@ func (c *Config) PrivateTargetsReason() string {
 		return "default when AUTH0_DOMAIN or AUTH0_AUDIENCE is set (partial Auth0 configuration)"
 	default:
 		return "default for API-key-only (self-hosted) mode"
+	}
+}
+
+// resolveSMTPSenders validates the sender addresses when SMTP is configured
+// (SMTP_HOST set), so a bad value stops startup instead of making every email
+// fail when it is composed. SMTP_FROM and SMTP_FROM_NOREPLY, when set, must
+// each be one address with an optional display name ("Name <a@example.com>"
+// or "a@example.com"). SMTP_FROM unset keeps existing deployments starting:
+// before this check such a deployment sent its mail with an empty sender
+// (MAIL FROM:<>, "From: Pong <>"); it now uses SMTP_USER when that is an
+// email address, otherwise pong@ followed by the BASE_URL host name (or
+// pong@localhost), and main logs a warning (SMTPFromDefaulted).
+func (c *Config) resolveSMTPSenders() error {
+	if !c.SMTPConfigured() {
+		return nil
+	}
+	if c.SMTPFrom == "" {
+		c.SMTPFrom = c.fallbackSMTPFrom()
+		c.SMTPFromDefaulted = true
+	} else if err := validateSender(c.SMTPFrom); err != nil {
+		return fmt.Errorf("invalid SMTP_FROM %q: %w", c.SMTPFrom, err)
+	}
+	if c.SMTPFromNoreply != "" {
+		if err := validateSender(c.SMTPFromNoreply); err != nil {
+			return fmt.Errorf("invalid SMTP_FROM_NOREPLY %q: %w", c.SMTPFromNoreply, err)
+		}
+	}
+	return nil
+}
+
+// validateSender checks an operator-configured sender: one address with an
+// optional display name, no control characters.
+func validateSender(s string) error {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return errors.New("must not contain control characters")
+		}
+	}
+	a, err := mail.ParseAddress(s)
+	if err != nil {
+		return fmt.Errorf("must be one email address, optionally with a display name (e.g. \"Pong <alerts@example.com>\"): %v", err)
+	}
+	if !strings.Contains(a.Address, "@") {
+		return errors.New("must be an email address")
+	}
+	return nil
+}
+
+// fallbackSMTPFrom is the sender used when SMTP_FROM is not set.
+func (c *Config) fallbackSMTPFrom() string {
+	if c.SMTPUser != "" {
+		if a, err := mail.ParseAddress(c.SMTPUser); err == nil && a.Name == "" && a.Address == c.SMTPUser {
+			return c.SMTPUser
+		}
+	}
+	host := "localhost"
+	if u, err := url.Parse(c.BaseURL); err == nil {
+		if h := u.Hostname(); h != "" {
+			if _, err := netip.ParseAddr(h); err != nil {
+				host = h
+			}
+		}
+	}
+	addr := "pong@" + host
+	if _, err := mail.ParseAddress(addr); err != nil {
+		return "pong@localhost"
+	}
+	return addr
+}
+
+// SMTPConfigured reports whether an SMTP server is configured for email
+// alerts and verification emails.
+func (c *Config) SMTPConfigured() bool {
+	return c.SMTPHost != ""
+}
+
+// RequireEmailVerification reports whether new or changed email alert
+// contacts must confirm their address (by clicking the emailed link) before
+// they receive alerts or test emails. REQUIRE_EMAIL_VERIFICATION wins when
+// set; otherwise verification is required whenever AUTH0_DOMAIN or
+// AUTH0_AUDIENCE is set (multi-tenant, including a partial Auth0
+// configuration, as for AllowPrivateTargets) and SMTP is configured, so
+// tenants cannot make the server mail addresses that never opted in. It is
+// off by default in API-key-only (self-hosted) mode and when SMTP is not
+// configured (no verification email could be sent).
+func (c *Config) RequireEmailVerification() bool {
+	if c.RequireEmailVerificationOverride != nil {
+		return *c.RequireEmailVerificationOverride
+	}
+	return (c.Auth0Domain != "" || c.Auth0Audience != "") && c.SMTPConfigured()
+}
+
+// EmailVerificationReason explains, for the startup log, where the
+// RequireEmailVerification policy comes from.
+func (c *Config) EmailVerificationReason() string {
+	switch {
+	case c.RequireEmailVerificationOverride != nil:
+		return "set by REQUIRE_EMAIL_VERIFICATION"
+	case c.Auth0Domain == "" && c.Auth0Audience == "":
+		return "default for API-key-only (self-hosted) mode"
+	case !c.SMTPConfigured():
+		return "default when SMTP is not configured"
+	default:
+		return "default for Auth0 (multi-tenant) mode with SMTP configured"
 	}
 }
 

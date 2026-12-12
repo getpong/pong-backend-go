@@ -381,7 +381,7 @@ type fakeContactStore struct {
 	updated  *model.AlertContact
 }
 
-func (f *fakeContactStore) CreateAlertContact(ctx context.Context, ac *model.AlertContact, verifyToken string) (*model.AlertContact, error) {
+func (f *fakeContactStore) CreateAlertContact(ctx context.Context, ac *model.AlertContact, verifyToken string, _ int) (*model.AlertContact, error) {
 	c := *ac
 	f.created = &c
 	return &c, nil
@@ -396,7 +396,7 @@ func (f *fakeContactStore) ListAlertContacts(ctx context.Context, userID int64) 
 	return []model.AlertContact{*f.existing}, nil
 }
 
-func (f *fakeContactStore) UpdateAlertContact(ctx context.Context, ac *model.AlertContact, verified int, verifyToken string) error {
+func (f *fakeContactStore) UpdateAlertContact(ctx context.Context, ac *model.AlertContact, verified int, verifyToken string, _ int) error {
 	c := *ac
 	f.updated = &c
 	return nil

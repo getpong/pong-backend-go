@@ -312,14 +312,14 @@ func looksNumeric(h string) bool {
 // internalSuffixes are DNS suffixes that are not delegated in the public DNS
 // and are used for private networks.
 var internalSuffixes = []string{
-	"localhost", "local", "internal", "home.arpa", "lan", "home", "corp", "intranet", "private",
+	"localhost", "localdomain", "local", "internal", "home.arpa", "lan", "home", "corp", "intranet", "private",
 }
 
 // IsInternalHostname reports whether name can only refer to a private
 // network: a single label (resolved through the server's search domains),
 // "localhost", or a name under a suffix that is reserved for or commonly used
-// on private networks (.localhost, .local, .internal, .home.arpa, .lan, .home,
-// .corp, .intranet, .private).
+// on private networks (.localhost, .localdomain, .local, .internal, .home.arpa,
+// .lan, .home, .corp, .intranet, .private).
 func IsInternalHostname(name string) bool {
 	n := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), "."))
 	if n == "" {

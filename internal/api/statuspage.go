@@ -36,6 +36,12 @@ type StatusPageHandler struct {
 const maxPasswordFormBytes = 8 << 10
 
 // NewStatusPageHandler creates a new StatusPageHandler and parses the templates.
+// Bounds for the free text of a status page, shown on its public page.
+const (
+	maxStatusPageNameRunes        = 200
+	maxStatusPageDescriptionRunes = 1000
+)
+
 func NewStatusPageHandler(s store.APIStore) *StatusPageHandler {
 	funcMap := template.FuncMap{
 		"lastIdx": func(s []model.DailyUptime) int {
@@ -102,6 +108,14 @@ func (h *StatusPageHandler) Create(w http.ResponseWriter, r *http.Request) {
 
 	if req.Name == "" {
 		respondError(w, http.StatusBadRequest, "name is required")
+		return
+	}
+	if err := validateFreeText("name", req.Name, maxStatusPageNameRunes); err != nil {
+		respondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := validateMultilineText("description", req.Description, maxStatusPageDescriptionRunes); err != nil {
+		respondError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -185,10 +199,24 @@ func (h *StatusPageHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.Name != nil {
+	// Free text shown on the public page is checked only when the request
+	// changes it, so a legacy page stays editable.
+	if req.Name != nil && *req.Name != existing.Name {
+		if *req.Name == "" {
+			respondError(w, http.StatusBadRequest, "name is required")
+			return
+		}
+		if err := validateFreeText("name", *req.Name, maxStatusPageNameRunes); err != nil {
+			respondError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		existing.Name = *req.Name
 	}
-	if req.Description != nil {
+	if req.Description != nil && *req.Description != existing.Description {
+		if err := validateMultilineText("description", *req.Description, maxStatusPageDescriptionRunes); err != nil {
+			respondError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		existing.Description = *req.Description
 	}
 	if req.Password != nil {

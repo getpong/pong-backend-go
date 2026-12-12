@@ -1750,18 +1750,35 @@ func (s *SQLiteStore) GetUptimePercentage(ctx context.Context, monitorID, userID
 // Alert Contacts
 // ---------------------------------------------------------------------------
 
-func (s *SQLiteStore) CreateAlertContact(ctx context.Context, ac *model.AlertContact, verifyToken string) (*model.AlertContact, error) {
+func (s *SQLiteStore) CreateAlertContact(ctx context.Context, ac *model.AlertContact, verifyToken string, maxUnverified int) (*model.AlertContact, error) {
 	now := time.Now().UTC().Format(timeFormat)
 	verified := 1
+	verifyAddress := ""
+	capLimit := 0 // no cap
 	if ac.Type == "email" && verifyToken != "" {
 		verified = 0
+		verifyAddress = ac.Value
+		capLimit = maxUnverified
+	} else {
+		verifyToken = ""
 	}
+	// The cap is checked by the insert itself: a writing statement takes
+	// SQLite's write lock before it reads, so concurrent creations are
+	// serialised and cannot exceed it.
 	res, err := s.db.ExecContext(ctx,
-		"INSERT INTO alert_contacts (user_id, type, value, name, verified, verify_token, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-		ac.UserID, ac.Type, ac.Value, ac.Name, verified, verifyToken, now,
+		`INSERT INTO alert_contacts (user_id, type, value, name, verified, verify_token, verify_address, created_at)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?
+		WHERE ? <= 0 OR (SELECT COUNT(*) FROM alert_contacts WHERE user_id = ? AND type = 'email' AND verified = 0) < ?`,
+		ac.UserID, ac.Type, ac.Value, ac.Name, verified, verifyToken, verifyAddress, now,
+		capLimit, ac.UserID, capLimit,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("insert alert contact: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return nil, err
+	} else if n == 0 {
+		return nil, ErrTooManyUnverified
 	}
 
 	id, err := res.LastInsertId()
@@ -1775,10 +1792,18 @@ func (s *SQLiteStore) CreateAlertContact(ctx context.Context, ac *model.AlertCon
 	return ac, nil
 }
 
-// VerifyAlertContact marks an alert contact as verified by token.
+// VerifyAlertContact marks an alert contact as verified by token. The token
+// verifies only the address it was issued for (verify_address): if the
+// contact's address changed since, nothing happens. Tokens stored before
+// verify_address existed have it empty and verify nothing (the user resends).
 func (s *SQLiteStore) VerifyAlertContact(ctx context.Context, token string) error {
+	if token == "" {
+		return sql.ErrNoRows
+	}
 	res, err := s.db.ExecContext(ctx,
-		"UPDATE alert_contacts SET verified = 1, verify_token = '' WHERE verify_token = ? AND verified = 0",
+		`UPDATE alert_contacts SET verified = 1, verify_token = '', verify_address = ''
+		WHERE verify_token = ? AND verified = 0 AND type = 'email'
+			AND verify_address != '' AND value = verify_address`,
 		token,
 	)
 	if err != nil {
@@ -1791,21 +1816,25 @@ func (s *SQLiteStore) VerifyAlertContact(ctx context.Context, token string) erro
 	return nil
 }
 
-// ResendVerification sets a new verify token for an unverified email contact.
+// ResendVerification sets a new verify token for an unverified email contact,
+// bound to its current address, and returns that address. One statement, so
+// the address returned (and mailed) is the one the token was stored for even
+// if the address is changed concurrently.
 func (s *SQLiteStore) ResendVerification(ctx context.Context, id, userID int64, token string) (string, error) {
+	if token == "" {
+		return "", errors.New("empty verification token")
+	}
 	var email string
 	err := s.db.QueryRowContext(ctx,
-		"SELECT value FROM alert_contacts WHERE id = ? AND user_id = ? AND type = 'email' AND verified = 0",
-		id, userID,
+		`UPDATE alert_contacts SET verify_token = ?, verify_address = value
+		WHERE id = ? AND user_id = ? AND type = 'email' AND verified = 0
+		RETURNING value`,
+		token, id, userID,
 	).Scan(&email)
 	if err != nil {
 		return "", err
 	}
-	_, err = s.db.ExecContext(ctx,
-		"UPDATE alert_contacts SET verify_token = ? WHERE id = ?",
-		token, id,
-	)
-	return email, err
+	return email, nil
 }
 
 func (s *SQLiteStore) ListAlertContacts(ctx context.Context, userID int64) ([]model.AlertContact, error) {
@@ -1849,16 +1878,50 @@ func (s *SQLiteStore) GetAlertContact(ctx context.Context, id, userID int64) (*m
 	return &ac, nil
 }
 
-func (s *SQLiteStore) UpdateAlertContact(ctx context.Context, ac *model.AlertContact, verified int, verifyToken string) error {
-	res, err := s.db.ExecContext(ctx,
-		"UPDATE alert_contacts SET type = ?, value = ?, name = ?, verified = ?, verify_token = ? WHERE id = ? AND user_id = ?",
-		ac.Type, ac.Value, ac.Name, verified, verifyToken, ac.ID, ac.UserID,
-	)
+func (s *SQLiteStore) UpdateAlertContact(ctx context.Context, ac *model.AlertContact, verified int, verifyToken string, maxUnverified int) error {
+	var res sql.Result
+	var err error
+	switch {
+	case ac.Type == "email" && verifyToken != "":
+		// New pending token, bound to the new address, under the cap on
+		// unverified email contacts (not counting this one), checked by the
+		// update itself.
+		res, err = s.db.ExecContext(ctx,
+			`UPDATE alert_contacts SET type = ?, value = ?, name = ?, verified = 0, verify_token = ?, verify_address = ?
+			WHERE id = ? AND user_id = ?
+				AND (? <= 0 OR (SELECT COUNT(*) FROM alert_contacts
+					WHERE user_id = ? AND type = 'email' AND verified = 0 AND id != ?) < ?)`,
+			ac.Type, ac.Value, ac.Name, verifyToken, ac.Value, ac.ID, ac.UserID,
+			maxUnverified, ac.UserID, ac.ID, maxUnverified,
+		)
+	case verified == 1:
+		res, err = s.db.ExecContext(ctx,
+			"UPDATE alert_contacts SET type = ?, value = ?, name = ?, verified = 1, verify_token = '', verify_address = '' WHERE id = ? AND user_id = ?",
+			ac.Type, ac.Value, ac.Name, ac.ID, ac.UserID,
+		)
+	default:
+		// Still unverified, no new token (e.g. a rename): the pending token
+		// is kept, and still verifies only the address it was issued for. A
+		// verification that happened since the caller read the row is kept
+		// if the address is unchanged.
+		res, err = s.db.ExecContext(ctx,
+			`UPDATE alert_contacts SET type = ?, value = ?, name = ?,
+				verified = CASE WHEN verified = 1 AND type = ? AND value = ? THEN 1 ELSE 0 END
+			WHERE id = ? AND user_id = ?`,
+			ac.Type, ac.Value, ac.Name, ac.Type, ac.Value, ac.ID, ac.UserID,
+		)
+	}
 	if err != nil {
 		return err
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
+		if verifyToken != "" {
+			var one int
+			if s.db.QueryRowContext(ctx, "SELECT 1 FROM alert_contacts WHERE id = ? AND user_id = ?", ac.ID, ac.UserID).Scan(&one) == nil {
+				return ErrTooManyUnverified
+			}
+		}
 		return sql.ErrNoRows
 	}
 	return nil

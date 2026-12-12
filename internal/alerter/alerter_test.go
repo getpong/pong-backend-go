@@ -366,7 +366,7 @@ func TestSendEmailPlainServer(t *testing.T) {
 			t.Errorf("missing SMTP command %q in:\n%s", want, joined)
 		}
 	}
-	for _, want := range []string{"From: Pong <pong@example.com>\r\n", "To: user@example.com\r\n", "Subject: [Pong Monitor] m is DOWN\r\n"} {
+	for _, want := range []string{"From: \"Pong\" <pong@example.com>\r\n", "To: <user@example.com>\r\n", "Subject: [Pong Monitor] m is DOWN\r\n"} {
 		if !strings.Contains(res.data, want) {
 			t.Errorf("message missing %q:\n%s", want, res.data)
 		}

@@ -10,7 +10,10 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/getpong/pong-backend-go/internal/alerter"
 	"github.com/getpong/pong-backend-go/internal/config"
 	"github.com/getpong/pong-backend-go/internal/model"
 	"github.com/getpong/pong-backend-go/internal/netguard"
@@ -48,6 +51,73 @@ func validateMonitorTiming(monitorType string, intervalSecs, timeoutSecs int) er
 	}
 	if timeoutSecs > intervalSecs {
 		return fmt.Errorf("timeout_secs (%d) must not exceed interval_secs (%d)", timeoutSecs, intervalSecs)
+	}
+	return nil
+}
+
+// Bounds for free-text fields that reach alert emails, status pages and logs.
+const (
+	maxMonitorNameRunes = 200
+	maxTargetBytes      = 2048
+)
+
+// validateFreeText checks a name-like field: valid UTF-8, no control
+// characters (CR, LF, TAB, ...), Unicode line separators or bidi controls
+// (alerter.IsUnsafeRune), and at most maxRunes runes.
+func validateFreeText(field, value string, maxRunes int) error {
+	if alerter.HasControl(value) {
+		return fmt.Errorf("%s must not contain control characters or line breaks", field)
+	}
+	if utf8.RuneCountInString(value) > maxRunes {
+		return fmt.Errorf("%s must be at most %d characters", field, maxRunes)
+	}
+	return nil
+}
+
+// validateMultilineText is validateFreeText for a field entered in a text
+// area (a status page description): line breaks (LF, CRLF) are allowed, any
+// other control character, line separator or bidi control is not.
+func validateMultilineText(field, value string, maxRunes int) error {
+	if alerter.HasControl(strings.NewReplacer("\r\n", "", "\n", "").Replace(value)) {
+		return fmt.Errorf("%s must not contain control characters other than line breaks", field)
+	}
+	if utf8.RuneCountInString(value) > maxRunes {
+		return fmt.Errorf("%s must be at most %d characters", field, maxRunes)
+	}
+	return nil
+}
+
+// validateTargetText checks a target or DNS resolver as text (before any
+// type-specific parsing): no control characters, at most maxTargetBytes.
+func validateTargetText(field, value string) error {
+	if alerter.HasControl(value) {
+		return fmt.Errorf("%s must not contain control characters or line breaks", field)
+	}
+	if len(value) > maxTargetBytes {
+		return fmt.Errorf("%s must be at most %d characters", field, maxTargetBytes)
+	}
+	return nil
+}
+
+// Heartbeat secret bounds. The UI's generate button produces 32 hex
+// characters. Enforced when a secret is set or changed; an existing shorter
+// secret stays valid until changed.
+const (
+	minHeartbeatSecretLen = 16
+	maxHeartbeatSecretLen = 256
+)
+
+// validateHeartbeatSecret checks a new heartbeat secret; "" (no secret) is
+// allowed.
+func validateHeartbeatSecret(secret string) error {
+	if secret == "" {
+		return nil
+	}
+	if len(secret) < minHeartbeatSecretLen || len(secret) > maxHeartbeatSecretLen {
+		return fmt.Errorf("heartbeat_secret must be between %d and %d characters", minHeartbeatSecretLen, maxHeartbeatSecretLen)
+	}
+	if alerter.HasControl(secret) || strings.IndexFunc(secret, unicode.IsSpace) >= 0 {
+		return fmt.Errorf("heartbeat_secret must not contain spaces or control characters")
 	}
 	return nil
 }
@@ -240,6 +310,29 @@ func (h *MonitorHandler) Create(w http.ResponseWriter, r *http.Request) {
 	if !validMonitorTypes[req.Type] {
 		respondError(w, http.StatusBadRequest, "invalid monitor type")
 		return
+	}
+	if err := validateFreeText("name", req.Name, maxMonitorNameRunes); err != nil {
+		respondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := validateTargetText("target", req.Target); err != nil {
+		respondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := validateTargetText("dns_resolver", req.DnsResolver); err != nil {
+		respondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.Type == "heartbeat" {
+		if err := validateHeartbeatSecret(req.HeartbeatSecret); err != nil {
+			respondError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	} else {
+		// Only heartbeat monitors use a secret: a secret sent with another
+		// type is ignored, so it cannot be stored unchecked and become a
+		// heartbeat secret on a later type change.
+		req.HeartbeatSecret = ""
 	}
 	if req.Type != "heartbeat" && req.Target == "" {
 		respondError(w, http.StatusBadRequest, "target is required for this monitor type")
@@ -466,6 +559,7 @@ func (h *MonitorHandler) Update(w http.ResponseWriter, r *http.Request) {
 	// request actually changes it (see below).
 	storedType, storedInterval, storedTimeout := existing.Type, existing.IntervalSecs, existing.TimeoutSecs
 	storedTarget, storedResolver := existing.Target, existing.DnsResolver
+	storedName, storedSecret := existing.Name, existing.HeartbeatSecret
 
 	if req.Name != nil {
 		existing.Name = *req.Name
@@ -625,6 +719,48 @@ func (h *MonitorHandler) Update(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, "target is required for this monitor type")
 		return
 	}
+	// Free-text fields are checked only when the request changes them, so a
+	// legacy row stays editable.
+	if existing.Name != storedName {
+		if existing.Name == "" {
+			respondError(w, http.StatusBadRequest, "name is required")
+			return
+		}
+		if err := validateFreeText("name", existing.Name, maxMonitorNameRunes); err != nil {
+			respondError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if existing.Target != storedTarget {
+		if err := validateTargetText("target", existing.Target); err != nil {
+			respondError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if existing.DnsResolver != storedResolver {
+		if err := validateTargetText("dns_resolver", existing.DnsResolver); err != nil {
+			respondError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	// The heartbeat secret is checked whenever the monitor is (or becomes) a
+	// heartbeat monitor and its secret or type changes, so a secret stored
+	// on another type cannot bypass the rule through a type change; a legacy
+	// heartbeat monitor with a short secret stays editable while neither
+	// changes. Other types have no secret: a supplied one is ignored, and a
+	// type change away from heartbeat clears it.
+	if existing.Type == "heartbeat" {
+		if existing.HeartbeatSecret != storedSecret || storedType != "heartbeat" {
+			if err := validateHeartbeatSecret(existing.HeartbeatSecret); err != nil {
+				respondError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+	} else if storedType == "heartbeat" {
+		existing.HeartbeatSecret = ""
+	} else {
+		existing.HeartbeatSecret = storedSecret
+	}
 	// Like timing below, the target and resolver are only validated when
 	// the request changes them (or the type), so a legacy row that would no
 	// longer pass can still be renamed, paused, etc. The checkers enforce the
@@ -735,8 +871,8 @@ func (h *MonitorHandler) Results(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	limit := queryInt(r, "limit", 50)
-	offset := queryInt(r, "offset", 0)
+	limit := queryIntClamped(r, "limit", defaultResultsLimit, 1, maxResultsLimit)
+	offset := queryIntClamped(r, "offset", 0, 0, maxResultsOffset)
 
 	results, total, err := h.store.ListCheckResults(r.Context(), id, userID, limit, offset)
 	if err != nil {
@@ -762,7 +898,7 @@ func (h *MonitorHandler) Uptime(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	hours := queryInt(r, "hours", 24)
+	hours := queryIntClamped(r, "hours", defaultUptimeHours, 1, maxUptimeHours)
 
 	pct, err := h.store.GetUptimePercentage(r.Context(), id, userID, hours)
 	if err != nil {
@@ -794,10 +930,7 @@ func (h *MonitorHandler) DailyUptime(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	days := queryInt(r, "days", 90)
-	if days > 365 {
-		days = 365
-	}
+	days := queryIntClamped(r, "days", defaultDailyUptimeDays, 1, maxDailyUptimeDays)
 
 	data, err := h.store.GetDailyUptime(r.Context(), id, days)
 	if err != nil {
@@ -852,8 +985,22 @@ func (h *MonitorHandler) CheckNow(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusAccepted, map[string]string{"status": "queued"})
 }
 
-// queryInt reads an integer query parameter with a default value.
-func queryInt(r *http.Request, key string, def int) int {
+// Ranges for list and uptime query parameters. Out-of-range values are
+// clamped; missing or non-numeric values use the default. The responses echo
+// the effective values.
+const (
+	defaultResultsLimit    = 50
+	maxResultsLimit        = 500
+	maxResultsOffset       = 10_000_000
+	defaultUptimeHours     = 24
+	maxUptimeHours         = 24 * 366 // a year
+	defaultDailyUptimeDays = 90
+	maxDailyUptimeDays     = 365
+)
+
+// queryIntClamped reads an integer query parameter: def when missing or not
+// an integer, otherwise clamped to [lo, hi].
+func queryIntClamped(r *http.Request, key string, def, lo, hi int) int {
 	v := r.URL.Query().Get(key)
 	if v == "" {
 		return def
@@ -862,5 +1009,5 @@ func queryInt(r *http.Request, key string, def int) int {
 	if err != nil {
 		return def
 	}
-	return n
+	return min(max(n, lo), hi)
 }

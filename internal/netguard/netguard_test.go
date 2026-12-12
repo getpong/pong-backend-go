@@ -230,6 +230,7 @@ func TestCheckHost(t *testing.T) {
 		{"localhost", true},
 		{"LOCALHOST.", true},
 		{"foo.localhost", true},
+		{"localhost.localdomain", true},
 		{"printer.local", true},
 		{"metadata.google.internal", true},
 		{"nas.home.arpa", true},

@@ -526,7 +526,7 @@ func TestRouterStatusLoginOwnerLimit(t *testing.T) {
 
 	// Sustained: the attacker tries 10 per second for a minute, the other
 	// tenant logs in every 3 seconds (under its page's own limit). The owner
-	// gets 1 per 2s; the other tenant is never blocked.
+	// gets 1 per second; the other tenant is never blocked.
 	allowed := 0
 	for s := range 60 {
 		for range 10 {
@@ -542,11 +542,52 @@ func TestRouterStatusLoginOwnerLimit(t *testing.T) {
 			t.Fatalf("other owner at %ds: status %d", s, rec.Code)
 		}
 	}
-	if allowed != 30 {
-		t.Fatalf("attacker logins in 60s = %d, want 30", allowed)
+	if allowed != 60 {
+		t.Fatalf("attacker logins in 60s = %d, want 60", allowed)
 	}
 	if got := limits.statusLogin.rules[1].limiter.Len(); got != 2 {
 		t.Fatalf("owner keys = %d, want 2", got)
+	}
+}
+
+// An outsider attacking one page of an owner at that page's cap (1 per 2s)
+// uses half of the owner budget (1 per second): the owner's other pages keep
+// working. Starving them takes at least three pages attacked at once.
+func TestRouterStatusLoginOwnerNotStarvedByOnePage(t *testing.T) {
+	h, fs, clk, _ := newTestRouterLimits(t, nil)
+	addOwnerPages(t, fs, 1, "p", 4, "right")
+
+	// Wrong passwords from many clients against p-0, 10 per second for two
+	// minutes; the owner logs in to p-1 every 5 seconds.
+	n := 0
+	for s := range 120 {
+		for range 10 {
+			clk.Advance(100 * time.Millisecond)
+			postPasswordTo(h, "p-0", fmt.Sprintf("198.51.%d.%d:1", n/250, n%250), "wrong")
+			n++
+		}
+		if s%5 == 4 {
+			if rec := postPasswordTo(h, "p-1", fmt.Sprintf("192.0.2.%d:1", s%200), "right"); rec.Code != http.StatusSeeOther {
+				t.Fatalf("owner's other page at %ds: status %d", s, rec.Code)
+			}
+		}
+	}
+
+	// Three pages attacked at once drain the owner budget.
+	blocked := false
+	for range 120 {
+		for i := range 10 {
+			clk.Advance(100 * time.Millisecond)
+			postPasswordTo(h, fmt.Sprintf("p-%d", i%3), fmt.Sprintf("198.51.%d.%d:1", n/250, n%250), "wrong")
+			n++
+		}
+		if rec := postPasswordTo(h, "p-3", "192.0.2.250:1", "right"); rec.Code == http.StatusTooManyRequests {
+			blocked = true
+			break
+		}
+	}
+	if !blocked {
+		t.Fatal("three attacked pages never drained the owner budget")
 	}
 }
 
@@ -678,18 +719,57 @@ func TestRouterStatusViewLimit(t *testing.T) {
 	}
 }
 
+// The confirmation page (GET) and the confirmation (POST) share the per-IP
+// limit; only the POST reaches the store.
 func TestRouterVerifyEmailLimit(t *testing.T) {
 	h, fs, _ := newTestRouter(t, nil)
 	const ip = "192.0.2.30:1000"
 	for i := range 20 {
-		if rec := do(h, http.MethodGet, fmt.Sprintf("/verify-email/t%d", i), ip, nil, nil); rec.Code != http.StatusOK {
-			t.Fatalf("verify %d: status %d", i, rec.Code)
+		tok, _ := newVerifyToken(time.Now())
+		method := http.MethodGet
+		if i%2 == 1 {
+			method = http.MethodPost
+		}
+		if rec := do(h, method, "/verify-email/"+tok, ip, nil, nil); rec.Code != http.StatusOK {
+			t.Fatalf("%s %d: status %d", method, i, rec.Code)
 		}
 	}
-	assertLimited(t, do(h, http.MethodGet, "/verify-email/t", ip, nil, nil), false)
-	if got := fs.get(&fs.verifications); got != 20 {
-		t.Fatalf("verifications = %d, want 20", got)
+	rec := do(h, http.MethodPost, "/verify-email/t", ip, nil, nil)
+	assertLimited(t, rec, false)
+	if rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("refusal without the page headers: %v", rec.Header())
 	}
+	if got := fs.get(&fs.verifications); got != 10 {
+		t.Fatalf("verifications = %d, want 10", got)
+	}
+}
+
+// CORS responses expose Retry-After to the cross-origin frontend, on
+// successful, error and rate-limited responses alike; the allowed origin is
+// unchanged.
+func TestCORSExposesRetryAfter(t *testing.T) {
+	h, _, _ := newTestRouter(t, nil)
+	check := func(rec *httptest.ResponseRecorder) {
+		t.Helper()
+		if got := rec.Header().Get("Access-Control-Expose-Headers"); got != "Retry-After" {
+			t.Fatalf("status %d: Access-Control-Expose-Headers = %q", rec.Code, got)
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
+			t.Fatalf("Access-Control-Allow-Origin = %q", got)
+		}
+	}
+	origin := func(r *http.Request) { r.Header.Set("Origin", "https://app.example.com") }
+	check(do(h, http.MethodGet, "/healthz", "192.0.2.60:1", nil, origin))
+	check(do(h, http.MethodGet, "/api/v1/monitors", "192.0.2.60:1", nil, origin)) // 401
+	check(do(h, http.MethodOptions, "/api/v1/monitors", "192.0.2.60:1", nil, origin))
+	var rec *httptest.ResponseRecorder
+	for range 10 {
+		rec = do(h, http.MethodPost, "/api/v1/waitlist", "192.0.2.61:1", strings.NewReader(`{"email":"a@example.com"}`), origin)
+	}
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("waitlist: status %d, Retry-After %q", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	check(rec)
 }
 
 func TestRouterWaitlistLimitAndClientIP(t *testing.T) {

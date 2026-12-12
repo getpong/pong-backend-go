@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS alert_contacts (
     verified INTEGER NOT NULL DEFAULT 1,
     verify_token TEXT DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    verify_address TEXT NOT NULL DEFAULT '',
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 

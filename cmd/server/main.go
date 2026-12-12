@@ -110,6 +110,21 @@ func main() {
 		"tenant_dns_resolvers", resolvers,
 		"extra_blocked_cidrs", blocked,
 	)
+	// Email contacts: whether new or changed addresses must confirm before
+	// receiving anything (decided once from config, like the policy above).
+	slog.Info("email verification policy",
+		"required", cfg.RequireEmailVerification(),
+		"reason", cfg.EmailVerificationReason(),
+		"smtp_configured", cfg.SMTPConfigured(),
+	)
+	if cfg.RequireEmailVerification() && !cfg.SMTPConfigured() {
+		slog.Warn("email verification is required but SMTP is not configured (SMTP_HOST): verification emails cannot be sent, " +
+			"so new email contacts stay unverified and receive no alerts; configure SMTP or set REQUIRE_EMAIL_VERIFICATION=false")
+	}
+	if cfg.SMTPFromDefaulted {
+		slog.Warn("SMTP_FROM is not set: using a fallback sender address; set SMTP_FROM to the address your mail server accepts",
+			"sender", cfg.SMTPFrom)
+	}
 	if !allowPrivate && len(cfg.TenantDNSResolvers) == 0 {
 		slog.Warn("TENANT_DNS_RESOLVERS is not set: tenant checks and alerts resolve names with the server's own resolver; " +
 			"if it is an internal (split-horizon) resolver, tenants may observe records of names only it can resolve " +

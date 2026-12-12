@@ -22,6 +22,11 @@ func newRouter(s store.APIStore, cfg *config.Config, now func() time.Time) (http
 
 	monitors := NewMonitorHandler(s, cfg)
 	alerts := NewAlertHandler(s, cfg)
+	// Limits on email (and test alerts) the server sends on a tenant's
+	// behalf, applied by the handlers after the contact lookup.
+	alerts.testLimit = limits.contactTest
+	alerts.resendLimit = limits.verifyResend
+	alerts.verifyLimit = limits.verifyNew
 	heartbeat := NewHeartbeatHandler(s)
 	// The per-token and secret limits run inside the handler, after the
 	// monitor lookup.
@@ -78,7 +83,12 @@ func newRouter(s store.APIStore, cfg *config.Config, now func() time.Time) (http
 	mux.Handle("DELETE /api/v1/alert-contacts/{id}", authMW(http.HandlerFunc(alerts.DeleteContact)))
 	mux.Handle("POST /api/v1/alert-contacts/{id}/test", authMW(http.HandlerFunc(alerts.TestContact)))
 	mux.Handle("POST /api/v1/alert-contacts/{id}/resend", authMW(http.HandlerFunc(alerts.ResendVerification)))
-	mux.Handle("GET /verify-email/{token}", limits.verifyEmail.wrap(http.HandlerFunc(alerts.VerifyContact)))
+	// Email verification link (public): GET shows a confirmation page and
+	// changes nothing (mail scanners fetch links); only the page's POST
+	// verifies. Both share the per-IP limit; the security headers are set
+	// outside the limiter so refusals carry them too.
+	mux.Handle("GET /verify-email/{token}", alerts.verifyPageHeaders(limits.verifyEmail.wrap(http.HandlerFunc(alerts.VerifyContactPage))))
+	mux.Handle("POST /verify-email/{token}", alerts.verifyPageHeaders(limits.verifyEmail.wrap(http.HandlerFunc(alerts.VerifyContact))))
 
 	// Status page routes (protected)
 	mux.Handle("GET /api/v1/status-pages", authMW(http.HandlerFunc(statusPages.List)))
@@ -126,8 +136,10 @@ func newRouter(s store.APIStore, cfg *config.Config, now func() time.Time) (http
 	return handler, limits
 }
 
-// Rate limits for public, unauthenticated endpoints. Authenticated API routes
-// are not rate limited here.
+// Rate limits for public, unauthenticated endpoints, and for the
+// authenticated alert contact actions that make the server send email or
+// requests to tenant-chosen destinations (test button, verification emails).
+// Other authenticated API routes are not rate limited here.
 const (
 	// Bound on tracked keys per limiter. One entry costs about 140 bytes,
 	// so a full limiter holds under 3 MB (about 20 MB for all of them).
@@ -144,6 +156,10 @@ type publicLimits struct {
 	statusView      *rateLimiter
 	statusLogin     *rateLimiter
 	verifyEmail     *rateLimiter
+	// Authenticated, applied by AlertHandler after the contact lookup.
+	contactTest  *rateLimiter // test button: per contact and per user
+	verifyResend *rateLimiter // resend verification: per contact and per user
+	verifyNew    *rateLimiter // new or changed email address: per user
 }
 
 func newPublicLimits(cfg *config.Config, now func() time.Time) *publicLimits {
@@ -160,10 +176,14 @@ func newPublicLimits(cfg *config.Config, now func() time.Time) *publicLimits {
 		// Global ceiling on bcrypt work, whatever the source. Never refunded,
 		// so correct logins count against it too.
 		rateRule{name: "status_login_global", limiter: NewLimiter(50, 100*time.Millisecond, 1, now), key: keyGlobal},
-		// All protected pages of one account together get the budget of a
-		// single page, so creating many pages does not buy a larger share of
-		// the global budget: draining it takes 20 accounts. Not refunded.
-		rateRule{name: "status_login_owner", limiter: NewLimiter(30, 2*time.Second, maxTokenKeys, now), extraKey: keyByOwner},
+		// All protected pages of one account together: burst 30, then 1 per
+		// second, twice the per-page rate, so an outsider attacking one page
+		// at its cap (1 per 2s) cannot starve the owner's other pages;
+		// draining the owner budget needs at least three of its pages
+		// attacked at once. Creating many pages still does not buy a larger
+		// share of the global budget (10/s): draining it takes 10 accounts.
+		// Not refunded.
+		rateRule{name: "status_login_owner", limiter: NewLimiter(30, time.Second, maxTokenKeys, now), extraKey: keyByOwner},
 		// Distributed guessing against one page. Not refunded either.
 		rateRule{name: "status_login_token", limiter: NewLimiter(30, 2*time.Second, maxTokenKeys, now), key: keyByToken},
 		// Online password guessing from one client against one page. A
@@ -172,7 +192,31 @@ func newPublicLimits(cfg *config.Config, now func() time.Time) *publicLimits {
 		rateRule{name: "status_login_ip_token", limiter: NewLimiter(5, 12*time.Second, maxIPKeys, now), key: keyByIPAndToken, refundOnSuccess: true},
 	)
 
+	// Verification emails go to addresses the tenant typed, which have not
+	// opted in yet: one tenant must not be able to mail-bomb a third party or
+	// burn the operator's SMTP reputation. The per-user budget is shared by
+	// new email contacts, address changes and resends: burst 5, then 5 per
+	// hour (1 per 12 minutes). It also bounds how many unverified email
+	// contacts a user can create per hour (AlertHandler caps how many it can
+	// hold).
+	verifyUser := rateRule{name: "verify_email_user", limiter: NewLimiter(5, 12*time.Minute, maxTokenKeys, now), extraKey: keyByUser}
+
 	return &publicLimits{
+		// Test button (email, webhook or Slack): a few per minute per
+		// contact (burst 3, then 1 per 20s), enough to retry after fixing a
+		// webhook, and burst 10 then 10 per hour (1 per 6 minutes) per user.
+		contactTest: route(denyJSON,
+			rateRule{name: "contact_test_contact", limiter: NewLimiter(3, 20*time.Second, maxTokenKeys, now), extraKey: keyByContact},
+			rateRule{name: "contact_test_user", limiter: NewLimiter(10, 6*time.Minute, maxTokenKeys, now), extraKey: keyByUser},
+		),
+		// Resend: one per minute per contact (a user who did not get the
+		// first email can retry), within the per-user budget.
+		verifyResend: route(denyJSON,
+			rateRule{name: "verify_resend_contact", limiter: NewLimiter(1, time.Minute, maxTokenKeys, now), extraKey: keyByContact},
+			verifyUser,
+		),
+		// A new email contact, or an address change, sends one email.
+		verifyNew: route(denyJSON, verifyUser),
 		// Each signup inserts a row: burst 5, then 2 per minute per client.
 		waitlist: route(denyJSON,
 			rateRule{name: "waitlist_ip", limiter: NewLimiter(5, 30*time.Second, maxIPKeys, now), key: keyByIP},

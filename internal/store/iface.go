@@ -2,10 +2,16 @@ package store
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/getpong/pong-backend-go/internal/model"
 )
+
+// ErrTooManyUnverified is returned by CreateAlertContact and
+// UpdateAlertContact when the user already holds the maximum number of
+// unverified email contacts.
+var ErrTooManyUnverified = errors.New("too many unverified email contacts")
 
 // CheckerStore is consumed by the scheduler and checker to read due monitors
 // and persist check results. Extracting this interface allows swapping the
@@ -108,10 +114,27 @@ type APIStore interface {
 	// Alert contacts
 	ListAlertContacts(ctx context.Context, userID int64) ([]model.AlertContact, error)
 	GetAlertContact(ctx context.Context, id, userID int64) (*model.AlertContact, error)
-	CreateAlertContact(ctx context.Context, ac *model.AlertContact, verifyToken string) (*model.AlertContact, error)
-	UpdateAlertContact(ctx context.Context, ac *model.AlertContact, verified int, verifyToken string) error
+	// CreateAlertContact inserts ac. A non-empty verifyToken (the stored
+	// form of the token) makes an email contact unverified, with the token
+	// bound to ac.Value; it is then refused with ErrTooManyUnverified when
+	// maxUnverified > 0 and the user already has that many unverified email
+	// contacts (checked in the same statement as the insert).
+	CreateAlertContact(ctx context.Context, ac *model.AlertContact, verifyToken string, maxUnverified int) (*model.AlertContact, error)
+	// UpdateAlertContact writes ac. A non-empty verifyToken replaces the
+	// pending token, bound to ac.Value, under the same cap as
+	// CreateAlertContact (not counting ac itself); verified=1 clears any
+	// pending token; verified=0 without a token keeps the pending token
+	// (e.g. a rename), which still verifies only the address it was issued
+	// for.
+	UpdateAlertContact(ctx context.Context, ac *model.AlertContact, verified int, verifyToken string, maxUnverified int) error
 	DeleteAlertContact(ctx context.Context, id, userID int64) error
+	// VerifyAlertContact marks verified the unverified email contact holding
+	// token, only if its current address is the one the token was issued
+	// for, and clears the token (single use).
 	VerifyAlertContact(ctx context.Context, token string) error
+	// ResendVerification stores a new token for an unverified email contact,
+	// bound to its current address, and returns that address, in one
+	// statement.
 	ResendVerification(ctx context.Context, id, userID int64, token string) (string, error)
 	CountAlertContacts(ctx context.Context, userID int64) (int, error)
 	VerifyAlertContactOwnership(ctx context.Context, userID int64, contactIDs []int64) (bool, error)
