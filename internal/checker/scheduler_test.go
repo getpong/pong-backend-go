@@ -30,6 +30,7 @@ type fakeCheckerStore struct {
 	marked    []int64
 	saved     []int64
 	queries   int
+	maxLimit  int // largest limit passed to GetDueMonitors; -1 after an unbounded one
 	markErr   error
 	state     map[int64]store.MonitorCheckState
 	savedCond chan int64
@@ -47,6 +48,13 @@ func (f *fakeCheckerStore) GetDueMonitors(ctx context.Context, limit int) ([]mod
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.queries++
+	if f.maxLimit >= 0 { // -1 (sticky) once an unbounded query was made
+		if limit <= 0 {
+			f.maxLimit = -1
+		} else if limit > f.maxLimit {
+			f.maxLimit = limit
+		}
+	}
 	var out []model.Monitor
 	for _, m := range f.due {
 		if _, marked := f.markSeq[m.ID]; marked && !f.alwaysDue {
@@ -337,33 +345,71 @@ func TestTickRefillsQueueAsWorkersFreeUp(t *testing.T) {
 	}
 }
 
+// countingChecker runs inner and calls onCount with the number of checks
+// completed so far after each one.
+type countingChecker struct {
+	inner   Checker
+	n       atomic.Int64
+	onCount func(n int64)
+}
+
+func (c *countingChecker) Check(ctx context.Context, m model.Monitor) model.CheckResult {
+	r := c.inner.Check(ctx, m)
+	c.onCount(c.n.Add(1))
+	return r
+}
+
 // TestTickSustainedThroughput runs a real worker pool against a large backlog
 // of always-due monitors with short checks: one tick must keep the workers
-// fed for the whole window, far beyond the queue size, reading the backlog
+// fed while its window lasts, far beyond the queue size, reading the backlog
 // in batches and longest-waiting first.
+//
+// It is driven by counts, not by how many checks fit in a wall-clock window
+// (that depends on the machine): the window is far longer than the test, and
+// the tick is stopped (its context cancelled) once the workers have completed
+// target checks, 50 times the queue size. A tick that dispatched only what
+// fits in the queue, or stopped refilling it, never gets there: it returns
+// after a handful of dispatches and the count check fails.
 func TestTickSustainedThroughput(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	workerCtx, cancelWorkers := context.WithCancel(context.Background())
+	defer cancelWorkers()
+	tickCtx, stopTick := context.WithCancel(context.Background())
+	defer stopTick()
 
+	const workers = 4
 	fs := newFakeStore(httpMonitors(5000))
 	fs.alwaysDue = true
-	s := newTestScheduler(fs, sleepChecker(2*time.Millisecond), 4, 200*time.Millisecond)
-	stop := startWorkers(ctx, s, 4)
+	c := &countingChecker{inner: sleepChecker(time.Millisecond)}
+	s := newTestScheduler(fs, c, workers, time.Hour)
+	queue := cap(s.jobs)
+	target := int64(50 * queue)
+	c.onCount = func(n int64) {
+		if n == target {
+			stopTick()
+		}
+	}
+	stop := startWorkers(workerCtx, s, workers)
 
-	tickWithin(t, s, ctx, 2*time.Second)
+	// Failure bound only: about 1 s locally under -race.
+	tickWithin(t, s, tickCtx, time.Minute)
 	stop()
 
-	// 4 workers * 200ms / 2ms = 400 checks at best; the queue holds 8.
+	// target checks completed, so at least that many dispatched by one tick.
 	dispatched := fs.markedCount()
-	if dispatched < 100 {
-		t.Fatalf("one tick dispatched only %d monitors, want the queue refilled continuously", dispatched)
+	if int64(dispatched) < target || c.n.Load() < target {
+		t.Fatalf("one tick dispatched only %d monitors (%d checked, queue %d), want >= %d: the queue was not refilled continuously",
+			dispatched, c.n.Load(), queue, target)
 	}
-	// Batches, not the whole backlog: about one query per batch.
+	// Batches, not the whole backlog: about one query per batch, each
+	// limited to a batch plus the monitors in flight (queued or running).
 	fs.mu.Lock()
-	queries := fs.queries
+	queries, maxLimit := fs.queries, fs.maxLimit
 	fs.mu.Unlock()
 	if maxQ := dispatched/s.dueBatch + 2; queries > maxQ {
 		t.Fatalf("%d due queries for %d dispatches (batch %d), want <= %d", queries, dispatched, s.dueBatch, maxQ)
+	}
+	if maxL := s.dueBatch + queue + workers; maxLimit <= 0 || maxLimit > maxL {
+		t.Fatalf("due query limit up to %d, want 1..%d (a batch, not the backlog)", maxLimit, maxL)
 	}
 	// Longest-waiting first: never-marked monitors are dispatched in order.
 	for i, id := range fs.markedIDs() {

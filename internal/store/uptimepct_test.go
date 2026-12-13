@@ -159,7 +159,7 @@ func TestUptimeCountsSameAsRaw(t *testing.T) {
 
 		for _, now := range instants {
 			for _, h := range append(uptimeHours, 1+rng.Intn(8784)) {
-				compareUptime(t, s, m.ID, h, now)
+				wt, wu := compareUptime(t, s, m.ID, h, now)
 				// A fractional instant inside the same second.
 				compareUptime(t, s, m.ID, h, now.Add(time.Duration(rng.Int63n(int64(time.Second)))))
 				if total, _ := compareUptime(t, s, empty.ID, h, now); total != 0 {
@@ -167,9 +167,18 @@ func TestUptimeCountsSameAsRaw(t *testing.T) {
 				}
 				compareUptime(t, s, 999999, h, now) // no such monitor
 				// The same instant in other zones (GetUptimePercentage
-				// passes time.Now() in local time): days are UTC days.
+				// passes time.Now() in local time): days are UTC days. The
+				// legacy query sees the instant in UTC (sqliteNow), so its
+				// answer is the one just compared: not run again (under
+				// -race the legacy scans dominate this test's time).
 				for _, z := range []*time.Location{time.FixedZone("UTC-11", -11*3600), time.FixedZone("UTC+14", 14*3600)} {
-					compareUptime(t, s, m.ID, h, now.In(z))
+					gt, gu, err := s.uptimeCounts(ctx, m.ID, h, now.In(z))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if gt != wt || gu != wu {
+						t.Fatalf("monitor %d, %d hours at %s: got %d/%d, legacy %d/%d", m.ID, h, now.In(z), gu, gt, wu, wt)
+					}
 				}
 			}
 		}
