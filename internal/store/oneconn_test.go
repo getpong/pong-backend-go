@@ -285,6 +285,8 @@ func TestEveryStoreMethodWorksWithOneConnection(t *testing.T) {
 		{"GetMonitor", func(ctx context.Context) error { _, err := s.GetMonitor(ctx, mons[0], uid2); return expectErr(err) }},
 		{"GetUptimePercentage", func(ctx context.Context) error { _, err := s.GetUptimePercentage(ctx, mons[0], uid, 24); return err }},
 		{"GetUptimePercentage", func(ctx context.Context) error { _, err := s.GetUptimePercentage(ctx, mons[2], uid, 24); return err }}, // no results
+		// 90 days: raw rows of the first day + rollup rows.
+		{"GetUptimePercentage", func(ctx context.Context) error { _, err := s.GetUptimePercentage(ctx, mons[0], uid, 24*90); return err }},
 		{"GetDailyUptime", func(ctx context.Context) error { _, err := s.GetDailyUptime(ctx, mons[0], 7); return err }},
 		{"GetDailyUptimeForUser", func(ctx context.Context) error { // all monitors: with and without rollup rows
 			all, err := s.GetDailyUptimeForUser(ctx, uid, nil, 7, 0)

@@ -1158,7 +1158,14 @@ paths:
       operationId: getUptime
       tags: [Monitors]
       summary: Get uptime percentage
-      description: Returns the uptime percentage for a monitor over a specified number of hours.
+      description: >-
+        Returns the uptime percentage for a monitor over a specified number of
+        hours: up checks / all checks of the window x 100, or 100 when the window
+        has no checks. For a window reaching further back than the server's
+        retention (`RETENTION_DAYS`), the days older than the retention count the
+        checks recorded for them, as the daily uptime timeline does, while the
+        first, partial day of the window counts only the check results still
+        stored.
       parameters:
         - $ref: "#/components/parameters/MonitorId"
         - name: hours

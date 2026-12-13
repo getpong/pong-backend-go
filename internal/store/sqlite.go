@@ -1896,14 +1896,7 @@ func (s *SQLiteStore) GetUptimePercentage(ctx context.Context, monitorID, userID
 		return 0, fmt.Errorf("monitor not found")
 	}
 
-	var total, up int
-	err = s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'up' THEN 1 ELSE 0 END), 0)
-		FROM check_results
-		WHERE monitor_id = ?
-			AND checked_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ? || ' hours')`,
-		monitorID, fmt.Sprintf("-%d", hours),
-	).Scan(&total, &up)
+	total, up, err := s.uptimeCounts(ctx, monitorID, hours, time.Now())
 	if err != nil {
 		return 0, err
 	}
@@ -1912,6 +1905,50 @@ func (s *SQLiteStore) GetUptimePercentage(ctx context.Context, monitorID, userID
 		return 100.0, nil
 	}
 	return float64(up) / float64(total) * 100.0, nil
+}
+
+// uptimeCounts returns the number of check results of the monitor, and of
+// 'up' ones, with checked_at >= now - hours (whole seconds, UTC, as stored),
+// without reading every raw row of the window: raw rows only for the window's
+// first UTC day (from the window start to the next midnight), the rollup for
+// every later day (no upper bound, like the raw query: rows dated in the
+// future count). One statement, so both parts come from one snapshot.
+//
+// Exact as long as no raw row after the window start was ever pruned (for
+// example when the window is shorter than the shortest RETENTION_DAYS used
+// since the upgrade): a later day is then untouched by the pruner and its
+// rollup row equals its raw rows. Raising RETENTION_DAYS or disabling pruning
+// does not bring pruned rows back, so a window that starts inside the new
+// retention can still reach days pruned under an older, shorter one. Where
+// rows were pruned, the later days keep the counts the rollup has (as the
+// daily timeline), while the first day counts only the raw rows left. Callers pass hours <=
+// 24*DailyUptimeMinKeepDays, so no later day was deleted by PruneDailyUptime.
+// The first day's raw rows are selected by checked_at range plus their day
+// prefix, and the rollup by day > first day, so the two parts split the raw
+// query's rows exactly whatever the stored strings look like.
+//
+// hours < 0 counts nothing, as the raw query did (its modifier was invalid).
+func (s *SQLiteStore) uptimeCounts(ctx context.Context, monitorID int64, hours int, now time.Time) (total, up int, err error) {
+	if hours < 0 {
+		return 0, 0, nil
+	}
+	now = now.UTC()
+	start := now.AddDate(0, 0, -(hours / 24)).Add(-time.Duration(hours%24) * time.Hour)
+	firstDay := start.Format(dayFormat)
+	nextDay := time.Date(start.Year(), start.Month(), start.Day()+1, 0, 0, 0, 0, time.UTC).Format(dayFormat)
+	err = s.db.QueryRowContext(ctx,
+		`SELECT COALESCE(SUM(t), 0), COALESCE(SUM(u), 0) FROM (
+			SELECT COUNT(*) AS t, SUM(status = 'up') AS u FROM check_results
+			WHERE monitor_id = ? AND checked_at >= ? AND checked_at < ?
+				AND substr(checked_at, 1, 10) = ?
+			UNION ALL
+			SELECT SUM(total_checks), SUM(up_checks) FROM daily_uptime
+			WHERE monitor_id = ? AND day > ?
+		)`,
+		monitorID, start.Format(timeFormat), nextDay, firstDay,
+		monitorID, firstDay,
+	).Scan(&total, &up)
+	return total, up, err
 }
 
 // ---------------------------------------------------------------------------

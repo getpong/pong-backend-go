@@ -8,7 +8,7 @@ import (
 )
 
 // Public status pages are unauthenticated: without a cache every view would
-// recompute the 24-hour uptime (raw check results) and the 90-day timeline of
+// recompute the 24-hour uptime (up to a day of raw rows) and the 90-day timeline of
 // every monitor on the page. statusFiguresCache keeps those two figures per
 // monitor for a short time, so a popular or hammered page costs two small
 // indexed lookups per view (the page and its monitor list, never cached)
