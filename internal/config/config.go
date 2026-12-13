@@ -76,6 +76,12 @@ type Config struct {
 	UserRateLimit     int
 	UserRateBurst     int
 	UserMaxConcurrent int
+
+	// MaxAlertEmailsPerHour is MAX_ALERT_EMAILS_PER_HOUR: the most alert
+	// emails one contact is sent one by one in any rolling hour; further
+	// alerts are deferred to summary emails (none is dropped). 0 means no
+	// cap (also the zero value of a Config not built by Load).
+	MaxAlertEmailsPerHour int
 }
 
 // Where the effective tenant DNS resolvers come from.
@@ -91,6 +97,9 @@ var DefaultTenantDNSResolvers = []netip.AddrPort{
 	netip.MustParseAddrPort("8.8.8.8:53"),
 	netip.MustParseAddrPort("1.1.1.1:53"),
 }
+
+// DefaultMaxAlertEmailsPerHour is MAX_ALERT_EMAILS_PER_HOUR when unset.
+const DefaultMaxAlertEmailsPerHour = 20
 
 func Load() (*Config, error) {
 	cfg := &Config{
@@ -118,6 +127,15 @@ func Load() (*Config, error) {
 			return nil, fmt.Errorf("invalid REQUIRE_EMAIL_VERIFICATION %q: must be true or false", v)
 		}
 		cfg.RequireEmailVerificationOverride = &b
+	}
+
+	cfg.MaxAlertEmailsPerHour = DefaultMaxAlertEmailsPerHour
+	if v := os.Getenv("MAX_ALERT_EMAILS_PER_HOUR"); v != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || n < 0 {
+			return nil, fmt.Errorf("invalid MAX_ALERT_EMAILS_PER_HOUR %q: must be a non-negative integer (0 = no cap)", v)
+		}
+		cfg.MaxAlertEmailsPerHour = n
 	}
 
 	if v := os.Getenv("ENCRYPTION_KEY"); v != "" {

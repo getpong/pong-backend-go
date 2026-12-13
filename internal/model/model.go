@@ -83,6 +83,12 @@ type AlertContact struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// AlertLog is one alert delivery to one contact. Type is the monitor's new
+// status ("up"/"down"); Status is the outcome of the delivery (AlertStatus*);
+// SentAt is when the alert was recorded (for a deferred alert, when it was
+// deferred, not when its summary went out); Detail explains an outcome
+// other than sent (no resolved addresses); Channel is the contact type used
+// ("email", "slack", "webhook").
 type AlertLog struct {
 	ID             int64     `json:"id"`
 	MonitorID      int64     `json:"monitor_id"`
@@ -90,7 +96,32 @@ type AlertLog struct {
 	Type           string    `json:"type"`
 	Message        string    `json:"message"`
 	SentAt         time.Time `json:"sent_at"`
+	Status         string    `json:"status"`
+	Detail         string    `json:"detail,omitempty"`
+	Channel        string    `json:"channel,omitempty"`
 }
+
+// Alert delivery outcomes (alert_log.status, migration 009).
+const (
+	// AlertStatusSent: the SMTP server, webhook or Slack accepted the alert.
+	AlertStatusSent = "sent"
+	// AlertStatusFailed: the delivery was attempted and failed (SMTP error,
+	// webhook error or non-2xx answer, SMTP not configured).
+	AlertStatusFailed = "failed"
+	// AlertStatusRefused: not attempted because of a policy: unverified
+	// email contact, address or destination not allowed.
+	AlertStatusRefused = "refused"
+	// AlertStatusDeferred: an alert email over the contact's hourly cap
+	// (MAX_ALERT_EMAILS_PER_HOUR), waiting to be delivered in the next
+	// summary email. Pending until that summary is accepted.
+	AlertStatusDeferred = "deferred"
+	// AlertStatusSummarized: a deferred alert delivered in a summary email
+	// that the SMTP server accepted.
+	AlertStatusSummarized = "summarized"
+	// AlertStatusUnknown: rows written before migration 009 (and by older
+	// binaries), which recorded failed deliveries too.
+	AlertStatusUnknown = "unknown"
+)
 
 type StateChangeEvent struct {
 	Monitor   Monitor

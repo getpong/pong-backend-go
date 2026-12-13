@@ -116,11 +116,16 @@ CREATE TABLE IF NOT EXISTS alert_log (
     type TEXT NOT NULL,
     message TEXT NOT NULL DEFAULT '',
     sent_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    status TEXT NOT NULL DEFAULT 'unknown',
+    detail TEXT NOT NULL DEFAULT '',
+    channel TEXT NOT NULL DEFAULT '',
     FOREIGN KEY (monitor_id) REFERENCES monitors(id) ON DELETE CASCADE,
     FOREIGN KEY (alert_contact_id) REFERENCES alert_contacts(id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_alert_log_monitor_id ON alert_log(monitor_id);
+CREATE INDEX IF NOT EXISTS idx_alert_log_contact_sent ON alert_log(alert_contact_id, sent_at);
+CREATE INDEX IF NOT EXISTS idx_alert_log_deferred ON alert_log(alert_contact_id, monitor_id) WHERE status = 'deferred';
 
 -- Status pages
 CREATE TABLE IF NOT EXISTS status_pages (

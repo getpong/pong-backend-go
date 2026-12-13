@@ -50,6 +50,7 @@ func TestDropRedundantIndexMigration(t *testing.T) {
 		}
 		content := string(b)
 		if strings.HasPrefix(e.Name(), "001") {
+			content = withoutMigration009(t, content)
 			// The baseline before this change had the index.
 			const composite = "CREATE INDEX IF NOT EXISTS idx_check_results_checked_at"
 			if !strings.Contains(content, composite) {

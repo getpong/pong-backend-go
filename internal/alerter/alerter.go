@@ -2,6 +2,7 @@ package alerter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/getpong/pong-backend-go/internal/config"
 	"github.com/getpong/pong-backend-go/internal/model"
+	"github.com/getpong/pong-backend-go/internal/netguard"
 	"github.com/getpong/pong-backend-go/internal/store"
 )
 
@@ -111,7 +113,32 @@ type Alerter struct {
 	// Drop-warning limiter for tenants that are not tracked in tenants.
 	untrackedDropped  int
 	untrackedDropWarn time.Time
+
+	// Test hooks: now is the clock (nil: time.Now); sendMail sends an alert
+	// email (nil: sendEmail); sendRaw sends a composed summary email (nil:
+	// SendRawMail).
+	now      func() time.Time
+	sendMail func(ctx context.Context, cfg *config.Config, to string, event model.StateChangeEvent, note string) error
+	sendRaw  func(ctx context.Context, cfg *config.Config, from, to string, msg []byte) error
+	// summaryTicks drives runSummaries (nil: a summaryTick ticker).
+	summaryTicks <-chan time.Time
+
+	// bgLogs carries alert log rows written without a delivery to
+	// runLogWriter, so the consume loop never waits for the database:
+	// refusals of unverified email contacts, and email alerts deferred
+	// because a backlog was full (see deferOverflowLocked).
+	bgLogs chan model.AlertLog
+
+	// Summary emails of deferred alerts (see emailcap.go).
+	summaries summaryState
 }
+
+// logDrainTimeout bounds the writing of the queued alert log rows at
+// shutdown, from the moment Start returns.
+const logDrainTimeout = 3 * time.Second
+
+// bgLogBacklog bounds the alert log rows waiting for runLogWriter.
+const bgLogBacklog = 1000
 
 // NewAlerter creates a new Alerter. Webhook and Slack alerts are delivered
 // through sender, whose guard decides which destinations are allowed; a nil
@@ -132,6 +159,8 @@ func NewAlerter(s store.AlerterStore, alertCh chan model.StateChangeEvent, cfg *
 		totalBacklog:  defaultTotalBacklog,
 		sem:           make(chan struct{}, defaultMaxConcurrentSends),
 		tenants:       make(map[int64]*tenant),
+		bgLogs:        make(chan model.AlertLog, bgLogBacklog),
+		summaries:     newSummaryState(),
 	}
 }
 
@@ -139,10 +168,38 @@ func NewAlerter(s store.AlerterStore, alertCh chan model.StateChangeEvent, cfg *
 // cancelled or the channel is closed, then waits for the workers: after
 // cancellation they abort in-flight sends and drop queued deliveries; after the
 // channel is closed they drain the queues (each send bounded by its timeout).
+//
+// Two background loops run while Start does: the alert log writer (refused and
+// overflow-deferred alerts) and the summary sender (deferred alerts over the
+// email cap). When Start returns, the log writer writes the rows still
+// queued, for at most logDrainTimeout from then, while the workers stop; then
+// the summary sender stops (a summary in flight is abandoned, its alerts stay
+// deferred in the database for the next start).
+//
+// Shutdown time with the database locked by another connection: SQLite's
+// busy wait (5 s) is not cut short by a context, so a statement already
+// waiting finishes its wait. The writer starts no insert after
+// logDrainTimeout (3 s), so it is done within about 8 s; a worker's log insert
+// or a summary's resolve started at the stop ends within 5 s. About 8 s in
+// all, under the 10 s the server gives the alerter.
 func (a *Alerter) Start(ctx context.Context) {
 	slog.Info("alerter started")
 	defer close(a.done)
-	defer a.wg.Wait()
+	bgCtx, stopSummaries := context.WithCancel(ctx)
+	stopWriter := make(chan struct{})
+	var bg sync.WaitGroup
+	bg.Add(2)
+	go func() { defer bg.Done(); a.runLogWriter(stopWriter) }()
+	go func() { defer bg.Done(); a.runSummaries(bgCtx) }()
+	defer func() {
+		// Only this goroutine (handleEvent) feeds the log writer, so it can
+		// drain while the workers stop: everything it will ever get is
+		// queued already.
+		close(stopWriter)
+		a.wg.Wait()
+		stopSummaries()
+		bg.Wait()
+	}()
 
 	for {
 		select {
@@ -193,7 +250,8 @@ func (a *Alerter) handleEvent(ctx context.Context, event model.StateChangeEvent)
 		switch contact.Type {
 		case "email":
 			if !contact.Verified {
-				slog.Debug("skipping unverified email contact", "contact_id", contact.ID)
+				// Not queued (no worker, no send slot): only recorded.
+				a.logRefused(event, contact, message, "email address not verified")
 				continue
 			}
 		case "slack", "webhook":
@@ -253,7 +311,9 @@ func (a *Alerter) enqueue(ctx context.Context, d delivery) {
 		// t is only stored if it has work; a tenant over its own backlog
 		// always has (pending > 0 implies a worker), an idle tenant hitting
 		// the global cap is not kept, so the map does not grow.
-		a.dropLocked(t, d, t.workers > 0)
+		if !a.deferOverflowLocked(d) {
+			a.dropLocked(t, d, t.workers > 0)
+		}
 		return
 	}
 	a.tenants[userID] = t
@@ -275,6 +335,34 @@ func (a *Alerter) enqueue(ctx context.Context, d delivery) {
 		t.workers++
 		a.wg.Add(1)
 		go a.runWorker(ctx, t)
+	}
+}
+
+// deferOverflowLocked keeps an email alert that a full backlog would drop:
+// with the email cap on, it is recorded as deferred (by runLogWriter) and
+// goes out in the contact's next summary email, which gives each monitor's
+// latest state. It reports whether d was taken. a.mu must be held; it does
+// not block.
+func (a *Alerter) deferOverflowLocked(d delivery) bool {
+	c := d.contact
+	if a.cfg.MaxAlertEmailsPerHour <= 0 || c.Type != "email" || !c.Verified || !a.cfg.SMTPConfigured() {
+		return false
+	}
+	row := model.AlertLog{
+		MonitorID:      d.event.Monitor.ID,
+		AlertContactID: c.ID,
+		Type:           d.event.NewStatus,
+		Message:        d.message,
+		SentAt:         a.clock(),
+		Status:         model.AlertStatusDeferred,
+		Detail:         "alert backlog full: waits for the next summary email",
+		Channel:        c.Type,
+	}
+	select {
+	case a.bgLogs <- row:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -422,19 +510,125 @@ func (a *Alerter) removeTenantLocked(t *tenant) {
 	}
 }
 
-// deliver sends one alert to one contact and records it in the alert log.
-// A send that failed while ctx was cancelled (shutdown) is not logged: the
-// alert log has no success field, so a row would read as "sent".
-func (a *Alerter) deliver(ctx context.Context, event model.StateChangeEvent, contact model.AlertContact, message string) {
-	var sendErr error
-	switch contact.Type {
-	case "email":
-		sendErr = sendEmail(ctx, a.cfg, contact.Value, event)
-	case "slack":
-		sendErr = a.sender.SendSlack(ctx, contact.Value, event)
-	case "webhook":
-		sendErr = a.sender.SendWebhook(ctx, contact.Value, event)
+// logRefused hands the alert log row of an alert refused without queuing to
+// the log writer, without waiting; when its backlog is full the row is
+// dropped (counted, and the alert was not sent either way).
+func (a *Alerter) logRefused(event model.StateChangeEvent, contact model.AlertContact, message, detail string) {
+	row := model.AlertLog{
+		MonitorID:      event.Monitor.ID,
+		AlertContactID: contact.ID,
+		Type:           event.NewStatus,
+		Message:        message,
+		SentAt:         a.clock(),
+		Status:         model.AlertStatusRefused,
+		Detail:         detail,
+		Channel:        contact.Type,
 	}
+	select {
+	case a.bgLogs <- row:
+	default:
+		a.countDropped(1)
+		slog.Warn("alert log writer backlog full, refused alert not recorded",
+			"contact_id", contact.ID, "monitor_id", event.Monitor.ID)
+	}
+}
+
+// runLogWriter writes the rows queued by logRefused and deferOverflowLocked
+// until stop is closed, then the rows still queued. From stop on, every
+// insert (also one in progress) is bounded by logDrainTimeout from stop, and
+// no insert starts after it; rows left then are dropped (counted).
+func (a *Alerter) runLogWriter(stop <-chan struct{}) {
+	wctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-stop:
+		case <-wctx.Done():
+			return
+		}
+		t := time.NewTimer(logDrainTimeout)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			cancel()
+		case <-wctx.Done():
+		}
+	}()
+	insert := func(row *model.AlertLog) error {
+		ictx, cancel := context.WithTimeout(wctx, alertLogWriteTimeout)
+		defer cancel()
+		return a.store.InsertAlertLog(ictx, row)
+	}
+	for {
+		select {
+		case row := <-a.bgLogs:
+			if err := insert(&row); err != nil {
+				slog.Error("failed to insert alert log",
+					"monitor_id", row.MonitorID, "contact_id", row.AlertContactID, "status", row.Status, "error", err)
+			}
+		case <-stop:
+			for {
+				select {
+				case row := <-a.bgLogs:
+					err := wctx.Err()
+					if err == nil {
+						err = insert(&row)
+					}
+					if err != nil {
+						n := len(a.bgLogs) + 1
+						a.countDropped(n)
+						slog.Warn("alerter stopping: alert log rows not written (refused or deferred alerts)",
+							"count", n, "error", err)
+						return
+					}
+				default:
+					return
+				}
+			}
+		}
+	}
+}
+
+// insertLog writes an alert log row, bounded by alertLogWriteTimeout and
+// detached from ctx (a delivery that completed as shutdown began is still
+// recorded). It reports whether the row was written.
+func (a *Alerter) insertLog(ctx context.Context, row *model.AlertLog) bool {
+	logCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), alertLogWriteTimeout)
+	defer cancel()
+	if err := a.store.InsertAlertLog(logCtx, row); err != nil {
+		slog.Error("failed to insert alert log",
+			"monitor_id", row.MonitorID,
+			"contact_id", row.AlertContactID,
+			"status", row.Status,
+			"error", err,
+		)
+		return false
+	}
+	return true
+}
+
+// deliver sends one alert to one contact and records the outcome in the
+// alert log (model.AlertStatus*): sent, failed, refused, or deferred (an
+// email over the contact's hourly cap, see emailcap.go). A send that failed
+// while ctx was cancelled (shutdown) is not logged: it was not refused or
+// failed by the destination, it was abandoned.
+func (a *Alerter) deliver(ctx context.Context, event model.StateChangeEvent, contact model.AlertContact, message string) {
+	row := &model.AlertLog{
+		MonitorID:      event.Monitor.ID,
+		AlertContactID: contact.ID,
+		Type:           event.NewStatus,
+		Message:        message,
+		Channel:        contact.Type,
+	}
+	var note string
+	if contact.Type == "email" {
+		var deferred bool
+		if deferred, note = a.deferEmail(ctx, contact, row); deferred {
+			return // recorded as deferred: the next summary email carries it
+		}
+	}
+
+	status, detail, sendErr := a.attempt(ctx, event, contact, note)
 
 	if sendErr != nil && ctx.Err() != nil {
 		a.countDropped(1)
@@ -447,35 +641,94 @@ func (a *Alerter) deliver(ctx context.Context, event model.StateChangeEvent, con
 		return
 	}
 
-	if sendErr != nil {
-		slog.Error("failed to send alert",
-			"type", contact.Type,
-			"contact_id", contact.ID,
-			"monitor_id", event.Monitor.ID,
-			"error", sendErr,
-		)
-	} else {
+	switch status {
+	case model.AlertStatusSent:
 		slog.Info("alert sent",
 			"type", contact.Type,
 			"contact_id", contact.ID,
 			"monitor_id", event.Monitor.ID,
 		)
-	}
-
-	alertLog := &model.AlertLog{
-		MonitorID:      event.Monitor.ID,
-		AlertContactID: contact.ID,
-		Type:           event.NewStatus,
-		Message:        message,
-		SentAt:         time.Now(),
-	}
-	logCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), alertLogWriteTimeout)
-	defer cancel()
-	if err := a.store.InsertAlertLog(logCtx, alertLog); err != nil {
-		slog.Error("failed to insert alert log",
-			"monitor_id", event.Monitor.ID,
+	case model.AlertStatusRefused:
+		slog.Warn("alert not sent: refused by policy",
+			"type", contact.Type,
 			"contact_id", contact.ID,
-			"error", err,
+			"monitor_id", event.Monitor.ID,
+			"detail", detail,
+		)
+	default:
+		slog.Error("failed to send alert",
+			"type", contact.Type,
+			"contact_id", contact.ID,
+			"monitor_id", event.Monitor.ID,
+			"error", sendErr,
+			"detail", detail,
 		)
 	}
+
+	row.SentAt = a.clock()
+	row.Status = status
+	row.Detail = detail
+	a.insertLog(ctx, row)
+}
+
+// maxDetailRunes bounds the alert log detail of a failed delivery.
+const maxDetailRunes = 300
+
+// attempt delivers one alert and classifies the outcome. sendErr is the
+// error of a delivery that was attempted and failed (nil otherwise). note
+// ends the body of an alert email (empty: none).
+func (a *Alerter) attempt(ctx context.Context, event model.StateChangeEvent, contact model.AlertContact, note string) (status, detail string, sendErr error) {
+	if contact.Type == "email" {
+		return a.attemptEmail(ctx, event, contact, note)
+	}
+	switch contact.Type {
+	case "slack":
+		sendErr = a.sender.SendSlack(ctx, contact.Value, event)
+	case "webhook":
+		sendErr = a.sender.SendWebhook(ctx, contact.Value, event)
+	default:
+		return model.AlertStatusRefused, "unknown contact type", nil
+	}
+	switch {
+	case sendErr == nil:
+		return model.AlertStatusSent, "", nil
+	case netguard.IsRefused(sendErr):
+		// Destination not allowed (or, strict, a host name that cannot be
+		// used): the fixed tenant-safe message.
+		return model.AlertStatusRefused, netguard.DescribeError(sendErr), sendErr
+	default:
+		return model.AlertStatusFailed, truncateRunes(netguard.DescribeError(sendErr), maxDetailRunes), sendErr
+	}
+}
+
+// attemptEmail sends one alert email, unless the contact is unverified or
+// SMTP is not configured.
+func (a *Alerter) attemptEmail(ctx context.Context, event model.StateChangeEvent, contact model.AlertContact, note string) (status, detail string, sendErr error) {
+	if !contact.Verified {
+		return model.AlertStatusRefused, "email address not verified", nil
+	}
+	if !a.cfg.SMTPConfigured() {
+		return model.AlertStatusFailed, "email (SMTP) is not configured on this server", nil
+	}
+	send := a.sendMail
+	if send == nil {
+		send = sendEmail
+	}
+	sendErr = send(ctx, a.cfg, contact.Value, event, note)
+	var refused *RecipientRefusedError
+	switch {
+	case sendErr == nil:
+		return model.AlertStatusSent, "", nil
+	case errors.As(sendErr, &refused):
+		return model.AlertStatusRefused, truncateRunes(refused.Err.Error(), maxDetailRunes), sendErr
+	default:
+		return model.AlertStatusFailed, truncateRunes(OneLine(sendErr.Error()), maxDetailRunes), sendErr
+	}
+}
+
+func (a *Alerter) clock() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
 }

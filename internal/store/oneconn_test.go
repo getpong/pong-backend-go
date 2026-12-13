@@ -360,6 +360,13 @@ func TestEveryStoreMethodWorksWithOneConnection(t *testing.T) {
 			_, err = s.GetDailyUptimeForUser(ctx, uid, nil, 7, 20)
 			return expect(errors.Is(err, ErrTooManyDailyEntries), "all over the bound: %v", err)
 		}},
+		{"RecordHeartbeatPing", func(ctx context.Context) error {
+			if _, err := s.RecordHeartbeatPing(ctx, hbToken); err != nil {
+				return err
+			}
+			_, err := s.RecordHeartbeatPing(ctx, "unknown")
+			return expect(errors.Is(err, ErrMonitorNotFound), "unknown token: %v", err)
+		}},
 		{"GetAlertContactsForMonitor", func(ctx context.Context) error {
 			acs, err := s.GetAlertContactsForMonitor(ctx, mons[0])
 			if err != nil {
@@ -378,6 +385,69 @@ func TestEveryStoreMethodWorksWithOneConnection(t *testing.T) {
 				}
 			}
 			return nil
+		}},
+		{"CountAlertEmailsSentSince", func(ctx context.Context) error {
+			if err := s.InsertAlertLog(ctx, &model.AlertLog{MonitorID: mons[0], AlertContactID: contacts[0], Type: "up", Status: model.AlertStatusSent, Channel: "email", SentAt: now}); err != nil {
+				return err
+			}
+			n, _, err := s.CountAlertEmailsSentSince(ctx, contacts[0], now.Add(-time.Hour))
+			if err != nil {
+				return err
+			}
+			return expect(n == 1, "%d sent", n)
+		}},
+		{"HasDeferredAlerts", func(ctx context.Context) error {
+			if has, err := s.HasDeferredAlerts(ctx, contacts[0]); err != nil || has {
+				return expect(false, "before: %v %v", has, err)
+			}
+			for i := 0; i < 4; i++ { // two monitors, two alerts each
+				if err := s.InsertAlertLog(ctx, &model.AlertLog{MonitorID: mons[i%2], AlertContactID: contacts[0], Type: "down", Status: model.AlertStatusDeferred, Channel: "email", SentAt: now}); err != nil {
+					return err
+				}
+			}
+			has, err := s.HasDeferredAlerts(ctx, contacts[0])
+			if err != nil {
+				return err
+			}
+			return expect(has, "no deferred alerts")
+		}},
+		{"ListDeferredAlertContacts", func(ctx context.Context) error {
+			dcs, err := s.ListDeferredAlertContacts(ctx)
+			if err != nil {
+				return err
+			}
+			return expect(len(dcs) == 1 && dcs[0].ContactID == contacts[0], "contacts %+v", dcs)
+		}},
+		{"GetDeferredAlerts", func(ctx context.Context) error {
+			b, err := s.GetDeferredAlerts(ctx, contacts[0], 1)
+			if err != nil {
+				return err
+			}
+			if err := expect(b.Contact != nil && len(b.Monitors) == 1 && b.Monitors[0].Count == 2 && b.More == 1, "batch %+v", b); err != nil {
+				return err
+			}
+			b, err = s.GetDeferredAlerts(ctx, contacts[0]+1000, 10) // no such contact
+			if err != nil {
+				return err
+			}
+			return expect(b.Contact == nil && len(b.Monitors) == 0, "batch %+v", b)
+		}},
+		{"ResolveDeferredAlerts", func(ctx context.Context) error {
+			n, err := s.ResolveDeferredAlerts(ctx, contacts[0], mons[:2], 1<<62, model.AlertStatusSummarized, "test")
+			if err != nil {
+				return err
+			}
+			return expect(n == 4, "resolved %d", n)
+		}},
+		{"ExpireDeferredAlerts", func(ctx context.Context) error {
+			if err := s.InsertAlertLog(ctx, &model.AlertLog{MonitorID: mons[0], AlertContactID: contacts[0], Type: "down", Status: model.AlertStatusDeferred, Channel: "email", SentAt: now.Add(-48 * time.Hour)}); err != nil {
+				return err
+			}
+			n, err := s.ExpireDeferredAlerts(ctx, now.Add(-24*time.Hour), "given up")
+			if err != nil {
+				return err
+			}
+			return expect(n == 1, "expired %d", n)
 		}},
 		{"PruneCheckResults", func(ctx context.Context) error {
 			n, err := s.PruneCheckResults(ctx, 90)

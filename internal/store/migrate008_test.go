@@ -52,6 +52,7 @@ func preRollupMigrations(t *testing.T) string {
 		}
 		content := string(b)
 		if strings.HasPrefix(e.Name(), "001") {
+			content = withoutMigration009(t, content)
 			start := strings.Index(content, "-- Daily uptime rollup")
 			end := strings.Index(content, "END;\n")
 			if start < 0 || end < start {

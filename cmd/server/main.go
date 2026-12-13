@@ -128,6 +128,7 @@ func main() {
 		"required", cfg.RequireEmailVerification(),
 		"reason", cfg.EmailVerificationReason(),
 		"smtp_configured", cfg.SMTPConfigured(),
+		"max_alert_emails_per_hour", cfg.MaxAlertEmailsPerHour,
 	)
 	if cfg.RequireEmailVerification() && !cfg.SMTPConfigured() {
 		slog.Warn("email verification is required but SMTP is not configured (SMTP_HOST): verification emails cannot be sent, " +

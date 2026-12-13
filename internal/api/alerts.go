@@ -361,11 +361,21 @@ func (h *AlertHandler) CreateContact(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to create alert contact")
 		return
 	}
-	if verifyToken != "" {
-		go h.sendVerificationEmail(created.Value, verifyToken)
-	}
+	sent := verifyToken != "" && h.sendVerificationEmail(r.Context(), created.Value, verifyToken) == nil
 
-	respondJSON(w, http.StatusCreated, created)
+	respondJSON(w, http.StatusCreated, contactResponse{AlertContact: created, VerificationEmailSent: sent})
+}
+
+// contactResponse is the answer to creating or updating an alert contact:
+// the contact and whether a verification email was sent for it by this
+// request (accepted by the SMTP server). It is false when no email was
+// needed (not an email contact, address unchanged, verification not
+// required) and when one was needed but could not be sent (SMTP not
+// configured or failing): then the contact stays unverified ("verified":
+// false) and the user can try Resend.
+type contactResponse struct {
+	*model.AlertContact
+	VerificationEmailSent bool `json:"verification_email_sent"`
 }
 
 // allowNewUnverified checks, before a contact gets a new unverified email
@@ -485,11 +495,9 @@ func (h *AlertHandler) UpdateContact(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, "alert contact not found")
 		return
 	}
-	if verifyToken != "" {
-		go h.sendVerificationEmail(existing.Value, verifyToken)
-	}
+	sent := verifyToken != "" && h.sendVerificationEmail(r.Context(), existing.Value, verifyToken) == nil
 
-	respondJSON(w, http.StatusOK, existing)
+	respondJSON(w, http.StatusOK, contactResponse{AlertContact: existing, VerificationEmailSent: sent})
 }
 
 // DeleteContact removes an alert contact by ID for the authenticated user.
@@ -689,7 +697,12 @@ func (h *AlertHandler) ResendVerification(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	go h.sendVerificationEmail(email, token)
+	if err := h.sendVerificationEmail(r.Context(), email, token); err != nil {
+		// The new link is stored (earlier links no longer verify), but the
+		// email did not leave: say so instead of "sent".
+		respondError(w, http.StatusBadGateway, verificationSendFailedMsg)
+		return
+	}
 
 	respondJSON(w, http.StatusOK, map[string]string{"status": "sent"})
 }
@@ -697,19 +710,30 @@ func (h *AlertHandler) ResendVerification(w http.ResponseWriter, r *http.Request
 // smtpNotConfiguredMsg is the resend answer when no email can be sent.
 const smtpNotConfiguredMsg = "verification emails cannot be sent: email (SMTP) is not configured on this server; contact the operator"
 
-// verificationEmailTimeout bounds sending one verification email.
+// verificationSendFailedMsg is the resend answer when the SMTP server did not
+// accept the verification email (the details are logged on the server).
+const verificationSendFailedMsg = "the verification email could not be sent; try again later"
+
+// verificationEmailTimeout bounds sending one verification email; it stays
+// below the HTTP server's 60 s write timeout (the SMTP conversation itself is
+// bounded by the alerter's 15 s SMTP send timeout).
 const verificationEmailTimeout = 30 * time.Second
 
-func (h *AlertHandler) sendVerificationEmail(to, token string) {
+// sendVerificationEmail sends the verification link for token to to and
+// returns nil once the SMTP server accepted it. It runs in the request but
+// is not cut short if the client goes away (the token is already stored).
+// Errors are logged here; nothing is sent when SMTP is not configured or the
+// recipient is refused by the destination policy.
+func (h *AlertHandler) sendVerificationEmail(reqCtx context.Context, to, token string) error {
 	cfg := h.cfg
-	if cfg.SMTPHost == "" {
-		slog.Warn("SMTP not configured, skipping verification email", "to", to)
-		return
+	if !cfg.SMTPConfigured() {
+		slog.Warn("SMTP not configured, verification email not sent", "to", to)
+		return errors.New("SMTP not configured")
 	}
 	// Defence in depth: the handlers check the policy before calling this.
 	if err := alerter.CheckRecipientPolicy(cfg.AllowPrivateTargets(), to); err != nil {
-		slog.Error("verification email recipient not allowed, skipping", "to", to, "error", err)
-		return
+		slog.Error("verification email recipient not allowed, not sent", "to", to, "error", err)
+		return err
 	}
 
 	from := cfg.SMTPFromNoreply
@@ -729,12 +753,12 @@ func (h *AlertHandler) sendVerificationEmail(to, token string) {
 	envFrom, msg, err := alerter.ComposeMail(from, to, subject, body)
 	if err != nil {
 		slog.Error("failed to compose verification email", "to", to, "error", err)
-		return
+		return err
 	}
 
 	// The SMTP conversation is bounded by the alerter's SMTP send timeout; this
-	// outer deadline is only a backstop for the background goroutine.
-	ctx, cancel := context.WithTimeout(context.Background(), verificationEmailTimeout)
+	// outer deadline is only a backstop.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), verificationEmailTimeout)
 	defer cancel()
 
 	send := h.sendRaw
@@ -743,5 +767,7 @@ func (h *AlertHandler) sendVerificationEmail(to, token string) {
 	}
 	if err := send(ctx, cfg, envFrom, to, msg); err != nil {
 		slog.Error("failed to send verification email", "to", to, "error", err)
+		return err
 	}
+	return nil
 }

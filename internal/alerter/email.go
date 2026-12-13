@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log/slog"
 	"mime"
 	"mime/quotedprintable"
 	"net"
@@ -26,21 +27,34 @@ import (
 // SendEmail sends an alert email over SMTP (PlainAuth when credentials are set).
 // The delivery is bounded by smtpSendTimeout.
 func SendEmail(cfg *config.Config, to string, event model.StateChangeEvent) error {
-	return sendEmail(context.Background(), cfg, to, event)
+	return sendEmail(context.Background(), cfg, to, event, "")
 }
 
+// RecipientRefusedError is returned by the email senders when the recipient
+// address is refused before anything is sent: not one plain address
+// (ParseRecipient) or not allowed by the destination policy
+// (CheckRecipientPolicy).
+type RecipientRefusedError struct{ Err error }
+
+func (e *RecipientRefusedError) Error() string { return "send email: " + e.Err.Error() }
+func (e *RecipientRefusedError) Unwrap() error { return e.Err }
+
 // sendEmail is SendEmail with a context: cancelling ctx aborts an in-flight
-// SMTP conversation (used by the alerter on shutdown).
-func sendEmail(ctx context.Context, cfg *config.Config, to string, event model.StateChangeEvent) error {
-	from, msg, err := alertMessage(cfg, to, event)
+// SMTP conversation (used by the alerter on shutdown). A non-empty note is
+// added as a last paragraph of the body.
+func sendEmail(ctx context.Context, cfg *config.Config, to string, event model.StateChangeEvent, note string) error {
+	rcpt, err := ParseRecipient(to)
 	if err != nil {
-		return fmt.Errorf("send email: %w", err)
+		return &RecipientRefusedError{Err: err}
 	}
-	rcpt, _ := ParseRecipient(to) // validated by alertMessage
 	// Defensive: a contact stored before the domain policy existed (or under
 	// a permissive configuration) is not mailed at an internal-only domain
 	// when the policy is strict.
 	if err := CheckRecipientPolicy(cfg.AllowPrivateTargets(), rcpt); err != nil {
+		return &RecipientRefusedError{Err: err}
+	}
+	from, msg, err := alertMessage(cfg, to, event, note)
+	if err != nil {
 		return fmt.Errorf("send email: %w", err)
 	}
 	addr := net.JoinHostPort(cfg.SMTPHost, cfg.SMTPPort)
@@ -59,8 +73,8 @@ const (
 )
 
 // alertMessage builds the alert email for event: the envelope sender and the
-// complete message.
-func alertMessage(cfg *config.Config, to string, event model.StateChangeEvent) (string, []byte, error) {
+// complete message. note (operator text, may be empty) ends the body.
+func alertMessage(cfg *config.Config, to string, event model.StateChangeEvent, note string) (string, []byte, error) {
 	subject := fmt.Sprintf("[Pong Monitor] %s is %s", OneLine(event.Monitor.Name), strings.ToUpper(OneLine(event.NewStatus)))
 	body := fmt.Sprintf(
 		"Monitor: %s\nTarget: %s\nStatus: %s -> %s\nMessage: %s\nChecked at: %s\n",
@@ -71,6 +85,9 @@ func alertMessage(cfg *config.Config, to string, event model.StateChangeEvent) (
 		truncateRunes(OneLine(event.Result.Message), maxBodyFieldRunes),
 		event.Result.CheckedAt.UTC().Format("2006-01-02 15:04:05 UTC"),
 	)
+	if note != "" {
+		body += "\n" + note + "\n"
+	}
 	return ComposeMail(cfg.SMTPFrom, to, subject, body)
 }
 
@@ -469,7 +486,14 @@ func smtpConversation(conn net.Conn, host, user, pass, from string, to []string,
 	if err := w.Close(); err != nil {
 		return err
 	}
-	return c.Quit()
+	// The server accepted the message (250 after DATA): it is sent. A QUIT
+	// that fails (timeout, connection dropped) changes nothing for the
+	// recipient, so it must not turn a delivered email into a failure (a
+	// retried Resend would replace the link the user already received).
+	if err := c.Quit(); err != nil {
+		slog.Debug("smtp: QUIT failed after the message was accepted", "error", err)
+	}
+	return nil
 }
 
 // heloSpy records whether the SMTP client sent HELO, which net/smtp does only

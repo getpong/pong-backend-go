@@ -72,22 +72,17 @@ func (f *rlFakeStore) GetStatusPageMonitors(context.Context, int64) ([]model.Mon
 func (f *rlFakeStore) GetMonitorByHeartbeatToken(_ context.Context, token string) (*model.Monitor, error) {
 	f.count(&f.heartbeatReads)
 	if token != f.heartbeatToken {
-		return nil, errors.New("not found")
+		return nil, store.ErrMonitorNotFound
 	}
 	return &model.Monitor{ID: 1, HeartbeatToken: token, HeartbeatSecret: f.heartbeatSecret}, nil
 }
 
-func (f *rlFakeStore) UpdateHeartbeatPing(context.Context, string) (int64, error) { return 1, nil }
-
-func (f *rlFakeStore) UpdateMonitorStatus(context.Context, int64, string, time.Time) error {
-	return nil
-}
-
-func (f *rlFakeStore) ResetConsecutiveFails(context.Context, int64) error { return nil }
-
-func (f *rlFakeStore) InsertCheckResult(context.Context, *model.CheckResult) error {
+func (f *rlFakeStore) RecordHeartbeatPing(_ context.Context, token string) (int64, error) {
+	if token != f.heartbeatToken {
+		return 0, store.ErrMonitorNotFound
+	}
 	f.count(&f.checkResults)
-	return nil
+	return 1, nil
 }
 
 func (f *rlFakeStore) AddToWaitlist(context.Context, string) error {

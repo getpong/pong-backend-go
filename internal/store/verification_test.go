@@ -282,6 +282,9 @@ func TestVerifyAddressMigrationExistingDB(t *testing.T) {
 		}
 		// The baseline before this change had no verify_address.
 		content := strings.Replace(string(b), "    verify_address TEXT NOT NULL DEFAULT '',\n", "", 1)
+		if strings.HasPrefix(e.Name(), "001") {
+			content = withoutMigration009(t, content)
+		}
 		os.WriteFile(filepath.Join(old, e.Name()), []byte(content), 0o644)
 	}
 	dbPath := filepath.Join(t.TempDir(), "old.db")

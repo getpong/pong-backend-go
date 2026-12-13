@@ -16,6 +16,7 @@ import (
 	"github.com/getpong/pong-backend-go/internal/config"
 	"github.com/getpong/pong-backend-go/internal/model"
 	"github.com/getpong/pong-backend-go/internal/netguard"
+	"github.com/getpong/pong-backend-go/internal/store"
 )
 
 // permissiveSender delivers to any address, including the tests' 127.0.0.1
@@ -29,6 +30,10 @@ type fakeStore struct {
 	mu       sync.Mutex
 	contacts map[int64][]model.AlertContact
 	logs     []model.AlertLog
+	countErr error // CountAlertEmailsSentSince fails with it
+	hasErr   error // HasDeferredAlerts fails with it
+
+	deferredInsertErr error // InsertAlertLog fails with it for deferred rows
 }
 
 func (s *fakeStore) GetAlertContactsForMonitor(_ context.Context, monitorID int64) ([]model.AlertContact, error) {
@@ -40,8 +45,60 @@ func (s *fakeStore) GetAlertContactsForMonitor(_ context.Context, monitorID int6
 func (s *fakeStore) InsertAlertLog(_ context.Context, al *model.AlertLog) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.deferredInsertErr != nil && al.Status == model.AlertStatusDeferred {
+		return s.deferredInsertErr
+	}
 	s.logs = append(s.logs, *al)
 	return nil
+}
+
+func (s *fakeStore) CountAlertEmailsSentSince(_ context.Context, contactID int64, since time.Time) (int, time.Time, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.countErr != nil {
+		return 0, time.Time{}, s.countErr
+	}
+	n, oldest := 0, time.Time{}
+	for _, l := range s.logs {
+		if l.AlertContactID == contactID && l.Status == model.AlertStatusSent && l.Channel == "email" && l.SentAt.After(since) {
+			if n == 0 || l.SentAt.Before(oldest) {
+				oldest = l.SentAt
+			}
+			n++
+		}
+	}
+	return n, oldest, nil
+}
+
+func (s *fakeStore) HasDeferredAlerts(_ context.Context, contactID int64) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hasErr != nil {
+		return false, s.hasErr
+	}
+	for _, l := range s.logs {
+		if l.AlertContactID == contactID && l.Status == model.AlertStatusDeferred {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// The fake store has no summaries: the summary tests use SQLite.
+func (s *fakeStore) ListDeferredAlertContacts(context.Context) ([]store.DeferredContact, error) {
+	return nil, nil
+}
+
+func (s *fakeStore) GetDeferredAlerts(context.Context, int64, int) (*store.DeferredBatch, error) {
+	return &store.DeferredBatch{}, nil
+}
+
+func (s *fakeStore) ResolveDeferredAlerts(context.Context, int64, []int64, int64, string, string) (int64, error) {
+	return 0, nil
+}
+
+func (s *fakeStore) ExpireDeferredAlerts(context.Context, time.Time, string) (int64, error) {
+	return 0, nil
 }
 
 func (s *fakeStore) logCount() int {

@@ -559,6 +559,29 @@ components:
           description: When the contact was created.
           example: "2026-01-10T09:00:00Z"
 
+    AlertContactSaved:
+      description: |
+        The contact as saved by a create or update, and whether this request
+        sent a verification email for it.
+      allOf:
+        - $ref: "#/components/schemas/AlertContact"
+        - type: object
+          required: [verification_email_sent]
+          properties:
+            verification_email_sent:
+              type: boolean
+              description: |
+                true only when this request sent a verification email to the
+                contact's address and the SMTP server accepted it (the request
+                waits for the SMTP server, up to about 15 seconds). false when
+                no email was needed (not an email contact, address unchanged,
+                or verification not required: then `verified` is true) and
+                when one was needed but could not be sent (SMTP not configured
+                on the server, or the SMTP server refused or failed): then
+                `verified` is false and no link is on its way; the user can
+                press Resend, whose answer tells why (503 or 502).
+              example: true
+
     AlertContactCreate:
       type: object
       description: Request body for creating a new alert contact.
@@ -1436,7 +1459,30 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/AlertContact"
+                $ref: "#/components/schemas/AlertContactSaved"
+              examples:
+                verificationSent:
+                  summary: Email contact, verification email sent
+                  value:
+                    id: 7
+                    user_id: 1
+                    type: "email"
+                    value: "ops@example.com"
+                    name: "Ops Team"
+                    verified: false
+                    created_at: "2026-01-10T09:00:00Z"
+                    verification_email_sent: true
+                verificationNotSent:
+                  summary: Email contact, verification required but no email could be sent
+                  value:
+                    id: 8
+                    user_id: 1
+                    type: "email"
+                    value: "ops@example.com"
+                    name: "Ops Team"
+                    verified: false
+                    created_at: "2026-01-10T09:00:00Z"
+                    verification_email_sent: false
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -1464,11 +1510,14 @@ paths:
               $ref: "#/components/schemas/AlertContactUpdate"
       responses:
         "200":
-          description: Alert contact updated successfully.
+          description: |
+            Alert contact updated successfully. A verification email is sent
+            only when the address (or the type, to email) changed and
+            verification is required.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/AlertContact"
+                $ref: "#/components/schemas/AlertContactSaved"
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -1531,12 +1580,14 @@ paths:
       summary: Resend verification email
       description: |
         Resends the verification email for an unverified email contact.
-        Returns 404 if the contact is already verified or doesn't exist.
+        Returns 404 if the contact is already verified or doesn't exist. The
+        request waits for the SMTP server (up to about 15 seconds): 200 means
+        the SMTP server accepted the email.
       parameters:
         - $ref: "#/components/parameters/AlertContactId"
       responses:
         "200":
-          description: Verification email sent.
+          description: Verification email sent (accepted by the SMTP server).
           content:
             application/json:
               schema:
@@ -1545,10 +1596,37 @@ paths:
                   status:
                     type: string
                     example: "sent"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          description: Too many resends (Retry-After header, seconds).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          description: |
+            The SMTP server did not accept the verification email. A new link
+            was stored (earlier links no longer verify) but none was
+            delivered; try again later.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: "the verification email could not be sent; try again later"
+        "503":
+          description: Email (SMTP) is not configured on this server; no verification email can be sent.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: "verification emails cannot be sent: email (SMTP) is not configured on this server; contact the operator"
 
   /verify-email/{token}:
     get:
@@ -1805,7 +1883,30 @@ paths:
         "401":
           description: Secret mismatch. The X-Secret header is missing or does not match.
         "404":
-          $ref: "#/components/responses/NotFound"
+          description: No heartbeat monitor has this token.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: "invalid heartbeat token"
+        "429":
+          description: Too many pings (Retry-After header, seconds).
+        "503":
+          description: |
+            The ping could not be recorded (temporary server error, e.g. the
+            database was busy); nothing was written. Retry after the number
+            of seconds in the Retry-After header.
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: "heartbeat not recorded: temporary server error, retry later"
 
     post:
       operationId: pingHeartbeatPost
@@ -1845,7 +1946,30 @@ paths:
         "401":
           description: Secret mismatch. The X-Secret header is missing or does not match.
         "404":
-          $ref: "#/components/responses/NotFound"
+          description: No heartbeat monitor has this token.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: "invalid heartbeat token"
+        "429":
+          description: Too many pings (Retry-After header, seconds).
+        "503":
+          description: |
+            The ping could not be recorded (temporary server error, e.g. the
+            database was busy); nothing was written. Retry after the number
+            of seconds in the Retry-After header.
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: "heartbeat not recorded: temporary server error, retry later"
 
   # ---------- Public Status Page ----------
   /status/{token}:

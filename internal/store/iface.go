@@ -67,6 +67,14 @@ type CheckStateUpdate struct {
 type AlerterStore interface {
 	GetAlertContactsForMonitor(ctx context.Context, monitorID int64) ([]model.AlertContact, error)
 	InsertAlertLog(ctx context.Context, al *model.AlertLog) error
+	// Email cap (see alertlog.go): alert emails sent to a contact in a
+	// window, and the deferred alerts that wait for a summary email.
+	CountAlertEmailsSentSince(ctx context.Context, contactID int64, since time.Time) (int, time.Time, error)
+	HasDeferredAlerts(ctx context.Context, contactID int64) (bool, error)
+	ListDeferredAlertContacts(ctx context.Context) ([]DeferredContact, error)
+	GetDeferredAlerts(ctx context.Context, contactID int64, maxMonitors int) (*DeferredBatch, error)
+	ResolveDeferredAlerts(ctx context.Context, contactID int64, monitorIDs []int64, maxID int64, status, detail string) (int64, error)
+	ExpireDeferredAlerts(ctx context.Context, before time.Time, detail string) (int64, error)
 }
 
 // PrunerStore is consumed by the pruner to delete old data. The methods
@@ -96,7 +104,8 @@ type MonitorDailyUptime struct {
 }
 
 // ErrMonitorNotFound is returned by GetDailyUptimeForUser when a requested
-// monitor does not exist or belongs to another user.
+// monitor does not exist or belongs to another user, and by the heartbeat
+// lookups when no heartbeat monitor holds the token.
 var ErrMonitorNotFound = errors.New("monitor not found")
 
 // ErrPlanLimit is returned by the *WithinLimit methods when the write would
@@ -162,12 +171,13 @@ type APIStore interface {
 	// monitors x days would exceed maxEntries.
 	GetDailyUptimeForUser(ctx context.Context, userID int64, monitorIDs []int64, days, maxEntries int) ([]MonitorDailyUptime, error)
 
-	// Heartbeat
+	// Heartbeat. Both return ErrMonitorNotFound when no heartbeat monitor
+	// holds token; any other error is a storage failure (e.g. busy database).
 	GetMonitorByHeartbeatToken(ctx context.Context, token string) (*model.Monitor, error)
-	UpdateHeartbeatPing(ctx context.Context, token string) (int64, error)
-	UpdateMonitorStatus(ctx context.Context, id int64, status string, lastCheckedAt time.Time) error
-	ResetConsecutiveFails(ctx context.Context, monitorID int64) error
-	InsertCheckResult(ctx context.Context, cr *model.CheckResult) error
+	// RecordHeartbeatPing writes a ping (last ping time, status up, fails
+	// reset, an "up" check result) in one transaction and returns the
+	// monitor id.
+	RecordHeartbeatPing(ctx context.Context, token string) (int64, error)
 
 	// Alert contacts
 	ListAlertContacts(ctx context.Context, userID int64) ([]model.AlertContact, error)

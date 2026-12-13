@@ -3,8 +3,10 @@ package checker
 import (
 	"context"
 	"log/slog"
+	"math/rand/v2"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/getpong/pong-backend-go/internal/model"
@@ -58,7 +60,24 @@ type Scheduler struct {
 	// Rate limiting for the "scheduler saturated" warning (tick goroutine only).
 	lastSaturationWarn time.Time
 	saturatedTicks     int
+
+	// Check result save retries (see saveResult). saveRetryDelays holds the
+	// pause before each retry (its length is the number of retries); sleep
+	// waits (tests replace it); saveFailing is set when a result exhausted
+	// its retries and cleared by the next successful save: while it is set,
+	// results get a single attempt.
+	saveRetryDelays []time.Duration
+	sleep           func(ctx context.Context, d time.Duration) bool
+	saveFailing     atomic.Bool
 }
+
+// defaultSaveRetryDelays are the pauses before the retries of a check result
+// that could not be saved because the database was busy (another connection
+// held the write lock past busy_timeout, 5 s). Two retries: with busy_timeout
+// per attempt a result is given up at most about 17 s after its first
+// attempt began. Each pause gets up to 50% random jitter so busy workers do
+// not retry in step.
+var defaultSaveRetryDelays = []time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
 
 // saturationWarnEvery is the minimum interval between two "scheduler
 // saturated" warnings. Saturated ticks are counted in between.
@@ -98,6 +117,24 @@ func NewScheduler(s store.CheckerStore, guard *netguard.Guard, checker Checker, 
 		dispatchWindow:   tickInterval - min(tickInterval/10, maxDispatchMargin),
 		dueBatch:         queueSize,
 		inFlight:         make(map[int64]struct{}),
+		saveRetryDelays:  defaultSaveRetryDelays,
+		sleep:            sleepCtx,
+	}
+}
+
+// sleepCtx waits for d plus up to 50% jitter, or until ctx is done. It
+// reports whether the full wait elapsed.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if d > 0 {
+		d += rand.N(d/2 + 1)
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -346,17 +383,9 @@ func (s *Scheduler) runJob(ctx context.Context, workerID int, m model.Monitor) {
 	// The new state is computed from the monitor's current row, not from the
 	// snapshot m was dispatched with, so a heartbeat ping or other write that
 	// landed in between is not overwritten.
-	cur, upd, err := s.store.SaveCheckResult(ctx, m.ID, &result, func(cur store.MonitorCheckState) store.CheckStateUpdate {
-		return nextCheckState(m, result, cur)
-	})
+	cur, upd, err := s.saveResult(ctx, m, &result)
 	if err != nil {
-		// Nothing was persisted, so do not alert either: the transition will
-		// be detected again by the next check.
-		slog.Error("failed to save check result",
-			"monitor_id", m.ID,
-			"error", err,
-		)
-		return
+		return // logged by saveResult
 	}
 	if upd.Discard {
 		slog.Debug("check result superseded by a newer heartbeat ping, discarded", "monitor_id", m.ID)
@@ -391,6 +420,72 @@ func (s *Scheduler) runJob(ctx context.Context, workerID int, m model.Monitor) {
 			slog.Warn("alert channel full, dropping state change event",
 				"monitor_id", m.ID,
 			)
+		}
+	}
+}
+
+// saveResult saves a check result with SaveCheckResult, retrying (see
+// defaultSaveRetryDelays) when the database was busy and nothing was written
+// (store.RetryableSaveError), so a single attempt cannot insert the result
+// twice. A retry is made with the monitor still in flight, so no newer check
+// of it is saved in between, and decide reads the monitor's state again.
+//
+// It does not retry once ctx is done (shutdown: the pause is cut short and no
+// new attempt starts), on any other error (including a COMMIT error, whose
+// outcome is unknown), or while saveFailing is set: when a result has used
+// all its retries, the database is failing for a lasting reason, and results
+// get one attempt each, as before retries existed, until one is saved.
+//
+// A result that is not saved is dropped: no row, no state change, no alert.
+// The next check of the monitor (one interval later) sees the same condition
+// and records it; with a confirmation count, the dropped failure is not
+// counted.
+func (s *Scheduler) saveResult(ctx context.Context, m model.Monitor, result *model.CheckResult) (store.MonitorCheckState, store.CheckStateUpdate, error) {
+	decide := func(cur store.MonitorCheckState) store.CheckStateUpdate {
+		return nextCheckState(m, *result, cur)
+	}
+	for attempt := 0; ; attempt++ {
+		cur, upd, err := s.store.SaveCheckResult(ctx, m.ID, result, decide)
+		if err == nil {
+			if s.saveFailing.Swap(false) {
+				slog.Info("check results are being saved again", "monitor_id", m.ID)
+			}
+			return cur, upd, nil
+		}
+		retryable := store.RetryableSaveError(err) && ctx.Err() == nil
+		switch {
+		case !retryable:
+			if ctx.Err() == nil {
+				slog.Error("failed to save check result, dropped",
+					"monitor_id", m.ID,
+					"attempts", attempt+1,
+					"error", err,
+				)
+			}
+			return cur, upd, err
+		case s.saveFailing.Load():
+			slog.Error("failed to save check result, dropped (database busy; not retried until a save succeeds)",
+				"monitor_id", m.ID,
+				"attempts", attempt+1,
+				"error", err,
+			)
+			return cur, upd, err
+		case attempt >= len(s.saveRetryDelays):
+			s.saveFailing.Store(true)
+			slog.Error("failed to save check result after retries, dropped; further results get one attempt until a save succeeds",
+				"monitor_id", m.ID,
+				"attempts", attempt+1,
+				"error", err,
+			)
+			return cur, upd, err
+		}
+		slog.Warn("check result not saved (database busy), retrying",
+			"monitor_id", m.ID,
+			"attempt", attempt+1,
+			"error", err,
+		)
+		if !s.sleep(ctx, s.saveRetryDelays[attempt]) {
+			return cur, upd, err // shutting down
 		}
 	}
 }

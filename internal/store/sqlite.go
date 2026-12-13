@@ -44,6 +44,14 @@ type SQLiteStore struct {
 	pruneWindow     int
 	pruneMinPause   time.Duration
 	pruneAfterBatch func(deleted int64)
+
+	// Migration lock wait (see Migrate); zero values mean the defaults.
+	// migrateBusyTimeout, when set (tests), replaces busy_timeout on the
+	// migration connection while Migrate runs; migrateOnLockWait, when set,
+	// is called each time BEGIN IMMEDIATE gave up waiting for the write lock.
+	migrateLockWait    time.Duration
+	migrateBusyTimeout time.Duration
+	migrateOnLockWait  func()
 }
 
 // Options are the SQLite settings an operator can choose (see NewSQLiteWithOptions).
@@ -678,12 +686,47 @@ func sha256Hex(s string) string {
 	return hex.EncodeToString(h[:])
 }
 
+// migrateLockWaitDefault bounds how long Migrate keeps waiting for the
+// write lock while another process holds it, typically another instance
+// started on the same database that is applying a migration (008 takes
+// several seconds per few million check results, longer on slow disks).
+const migrateLockWaitDefault = 30 * time.Minute
+
+// migrateWaitLogEvery is the most often Migrate logs that it is waiting.
+const migrateWaitLogEvery = 30 * time.Second
+
+// migrateRetryPause separates two attempts to take the write lock, in case
+// SQLite answers BUSY without running the busy handler.
+const migrateRetryPause = 50 * time.Millisecond
+
 // Migrate reads .sql files from migrationsDir and executes unapplied ones.
 // All migrations run on a single dedicated connection with foreign_keys
 // temporarily disabled, so migrations may rebuild tables without cascading
 // child rows through ON DELETE CASCADE foreign keys.
+//
+// Concurrent starts: several processes may run Migrate on the same file at
+// once. The fresh-install baseline and each migration are applied in their
+// own BEGIN IMMEDIATE transaction, and whether they are still needed is
+// decided inside it (after the write lock is held), so exactly one process
+// applies each; the others wait for the lock (busy_timeout, retried for up
+// to migrateLockWaitDefault, logging every migrateWaitLogEvery) and then find
+// it recorded. When every migration is already recorded Migrate only reads
+// and never takes the write lock.
 func (s *SQLiteStore) Migrate(migrationsDir string) error {
 	ctx := context.Background()
+
+	entries, err := os.ReadDir(migrationsDir)
+	if err != nil {
+		return fmt.Errorf("read migrations directory: %w", err)
+	}
+	var files []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			files = append(files, e.Name())
+		}
+	}
+	sort.Strings(files)
+
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire migration connection: %w", err)
@@ -697,94 +740,178 @@ func (s *SQLiteStore) Migrate(migrationsDir string) error {
 	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys = OFF"); err != nil {
 		return fmt.Errorf("disable foreign keys: %w", err)
 	}
-
-	if _, err := conn.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
-		filename TEXT PRIMARY KEY,
-		applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
-	)`); err != nil {
-		return fmt.Errorf("create schema_migrations table: %w", err)
+	if s.migrateBusyTimeout > 0 {
+		var prev int
+		if err := conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&prev); err != nil {
+			return fmt.Errorf("read busy_timeout: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout = %d", s.migrateBusyTimeout.Milliseconds())); err != nil {
+			return fmt.Errorf("set busy_timeout: %w", err)
+		}
+		defer conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout = %d", prev))
 	}
 
-	entries, err := os.ReadDir(migrationsDir)
+	// Read-only first: a restart (or a second instance) with nothing to do
+	// does not take the write lock.
+	applied, err := appliedMigrations(ctx, conn)
 	if err != nil {
-		return fmt.Errorf("read migrations directory: %w", err)
-	}
-
-	var files []string
-	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
-			files = append(files, e.Name())
-		}
-	}
-	sort.Strings(files)
-
-	// Fresh install detection: no applied migrations.
-	// Run only the baseline (first file) which contains the current schema,
-	// and record all other migrations as already applied — self-hosters get
-	// a clean DB without running historical fixup migrations.
-	var migCount int
-	conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&migCount)
-	if migCount == 0 && len(files) > 0 {
-		baseline := files[0]
-		content, err := os.ReadFile(filepath.Join(migrationsDir, baseline))
-		if err != nil {
-			return fmt.Errorf("read baseline %s: %w", baseline, err)
-		}
-		tx, err := conn.BeginTx(ctx, nil)
-		if err != nil {
-			return fmt.Errorf("begin baseline tx: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, string(content)); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("execute baseline %s: %w", baseline, err)
-		}
-		for _, name := range files {
-			if _, err := tx.ExecContext(ctx, "INSERT INTO schema_migrations (filename) VALUES (?)", name); err != nil {
-				tx.Rollback()
-				return fmt.Errorf("record baseline migration %s: %w", name, err)
-			}
-		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("commit baseline: %w", err)
-		}
-		return nil
+		return err
 	}
 
 	for _, name := range files {
-		var count int
-		if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations WHERE filename = ?", name).Scan(&count); err != nil {
-			return fmt.Errorf("check migration %s: %w", name, err)
-		}
-		if count > 0 {
+		if applied[name] {
 			continue
 		}
+		baselineDone := false
+		err := s.migrationTx(ctx, conn, func() error {
+			if _, err := conn.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+		filename TEXT PRIMARY KEY,
+		applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+	)`); err != nil {
+				return fmt.Errorf("create schema_migrations table: %w", err)
+			}
+			// Re-read under the write lock: another instance may have
+			// applied it while this one waited.
+			now, err := appliedMigrations(ctx, conn)
+			if err != nil {
+				return err
+			}
 
-		content, err := os.ReadFile(filepath.Join(migrationsDir, name))
+			// Fresh install detection: no applied migrations.
+			// Run only the baseline (first file) which contains the current
+			// schema, and record all other migrations as already applied —
+			// self-hosters get a clean DB without running historical fixup
+			// migrations.
+			if len(now) == 0 {
+				baseline := files[0]
+				content, err := os.ReadFile(filepath.Join(migrationsDir, baseline))
+				if err != nil {
+					return fmt.Errorf("read baseline %s: %w", baseline, err)
+				}
+				if _, err := conn.ExecContext(ctx, string(content)); err != nil {
+					return fmt.Errorf("execute baseline %s: %w", baseline, err)
+				}
+				for _, f := range files {
+					if _, err := conn.ExecContext(ctx, "INSERT INTO schema_migrations (filename) VALUES (?)", f); err != nil {
+						return fmt.Errorf("record baseline migration %s: %w", f, err)
+					}
+				}
+				baselineDone = true
+				return nil
+			}
+			if now[name] {
+				return nil
+			}
+
+			content, err := os.ReadFile(filepath.Join(migrationsDir, name))
+			if err != nil {
+				return fmt.Errorf("read migration %s: %w", name, err)
+			}
+			if _, err := conn.ExecContext(ctx, string(content)); err != nil {
+				return fmt.Errorf("execute migration %s: %w", name, err)
+			}
+			if _, err := conn.ExecContext(ctx, "INSERT INTO schema_migrations (filename) VALUES (?)", name); err != nil {
+				return fmt.Errorf("record migration %s: %w", name, err)
+			}
+			return nil
+		})
 		if err != nil {
-			return fmt.Errorf("read migration %s: %w", name, err)
+			return err
 		}
-
-		tx, err := conn.BeginTx(ctx, nil)
-		if err != nil {
-			return fmt.Errorf("begin transaction for %s: %w", name, err)
-		}
-
-		if _, err := tx.ExecContext(ctx, string(content)); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("execute migration %s: %w", name, err)
-		}
-
-		if _, err := tx.ExecContext(ctx, "INSERT INTO schema_migrations (filename) VALUES (?)", name); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("record migration %s: %w", name, err)
-		}
-
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("commit migration %s: %w", name, err)
+		if baselineDone {
+			return nil
 		}
 	}
 
 	return nil
+}
+
+// appliedMigrations returns the filenames recorded in schema_migrations
+// (none if the table does not exist yet).
+func appliedMigrations(ctx context.Context, conn *sql.Conn) (map[string]bool, error) {
+	var n int
+	if err := conn.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'").Scan(&n); err != nil {
+		return nil, fmt.Errorf("check schema_migrations table: %w", err)
+	}
+	applied := map[string]bool{}
+	if n == 0 {
+		return applied, nil
+	}
+	rows, err := conn.QueryContext(ctx, "SELECT filename FROM schema_migrations")
+	if err != nil {
+		return nil, fmt.Errorf("read schema_migrations: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("read schema_migrations: %w", err)
+		}
+		applied[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read schema_migrations: %w", err)
+	}
+	return applied, nil
+}
+
+// migrationTx runs fn inside BEGIN IMMEDIATE ... COMMIT on conn, waiting for
+// the write lock as long as another connection holds it (see Migrate). If the
+// ROLLBACK after a failure fails, the connection may still hold the
+// transaction: it is marked bad so the pool closes it (SQLite rolls back).
+func (s *SQLiteStore) migrationTx(ctx context.Context, conn *sql.Conn, fn func() error) error {
+	if err := s.beginMigrationTx(ctx, conn); err != nil {
+		return err
+	}
+	err := fn()
+	if err == nil {
+		if _, err = conn.ExecContext(ctx, "COMMIT"); err == nil {
+			return nil
+		}
+		err = fmt.Errorf("commit migration: %w", err)
+	}
+	if _, rbErr := conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK"); rbErr != nil {
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+	}
+	return err
+}
+
+// beginMigrationTx runs BEGIN IMMEDIATE on conn. While another connection
+// holds the write lock, each attempt waits busy_timeout and fails with BUSY;
+// it is retried until migrateLockWaitDefault (or s.migrateLockWait) has
+// passed since the first attempt.
+func (s *SQLiteStore) beginMigrationTx(ctx context.Context, conn *sql.Conn) error {
+	bound := s.migrateLockWait
+	if bound <= 0 {
+		bound = migrateLockWaitDefault
+	}
+	start := time.Now()
+	var lastLog time.Time
+	for {
+		_, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE")
+		if err == nil {
+			return nil
+		}
+		if !isTransientTxError(err) {
+			return fmt.Errorf("begin migration transaction: %w", err)
+		}
+		if s.migrateOnLockWait != nil {
+			s.migrateOnLockWait()
+		}
+		waited := time.Since(start)
+		if waited >= bound {
+			return fmt.Errorf("begin migration transaction: database still locked after %v (another instance applying migrations?): %w", waited.Round(time.Second), err)
+		}
+		if lastLog.IsZero() || time.Since(lastLog) >= migrateWaitLogEvery {
+			slog.Info("waiting for another instance to finish database migrations",
+				"waited", waited.Round(time.Second), "gives_up_after", bound)
+			lastLog = time.Now()
+		}
+		if err := sleepCtx(ctx, migrateRetryPause); err != nil {
+			return err
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1221,8 +1348,10 @@ func (s *SQLiteStore) ResetMonitorHistory(ctx context.Context, id, userID int64)
 		return fmt.Errorf("delete daily uptime: %w", err)
 	}
 
+	// Deferred alerts are kept: they still go out in the contact's next
+	// summary email, so the contact's inbox ends with the latest state.
 	if _, err := tx.ExecContext(ctx,
-		"DELETE FROM alert_log WHERE monitor_id = ?", id,
+		"DELETE FROM alert_log WHERE monitor_id = ? AND status != 'deferred'", id,
 	); err != nil {
 		return fmt.Errorf("delete alert log: %w", err)
 	}
@@ -1527,6 +1656,9 @@ func (s *SQLiteStore) GetMonitorByHeartbeatToken(ctx context.Context, token stri
 		`SELECT `+monitorColumns+`
 		FROM monitors WHERE heartbeat_token = ? AND type = 'heartbeat'`, token,
 	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrMonitorNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1537,6 +1669,52 @@ func (s *SQLiteStore) GetMonitorByHeartbeatToken(ctx context.Context, token stri
 	}
 	m.AlertContactIDs = ids
 	return m, nil
+}
+
+// heartbeatPingMessage is the message of the check result a ping records.
+const heartbeatPingMessage = "Heartbeat ping received"
+
+// RecordHeartbeatPing records a ping for the heartbeat monitor holding token
+// in one transaction: heartbeat_last_ping, status "up", consecutive_fails 0
+// and last_checked_at on the monitor, and an "up" check result. Either all
+// of it is written or nothing. It returns the monitor's id, or
+// ErrMonitorNotFound when no heartbeat monitor holds token; any other error
+// (busy database, I/O) means nothing was written and the ping may be retried.
+func (s *SQLiteStore) RecordHeartbeatPing(ctx context.Context, token string) (int64, error) {
+	now := time.Now().UTC().Format(timeFormat)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	// The UPDATE comes first, so the transaction takes the write lock before
+	// it reads anything (no SQLITE_BUSY upgrade failure in WAL mode).
+	var id int64
+	err = tx.QueryRowContext(ctx,
+		`UPDATE monitors SET heartbeat_last_ping = ?, status = 'up', consecutive_fails = 0,
+			last_checked_at = ?, updated_at = ?
+		WHERE heartbeat_token = ? AND type = 'heartbeat'
+		RETURNING id`,
+		now, now, now, token,
+	).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrMonitorNotFound
+	}
+	if err != nil {
+		return 0, fmt.Errorf("record heartbeat ping: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO check_results (monitor_id, status, latency_ms, status_code, message, region, checked_at)
+		VALUES (?, 'up', 0, 0, ?, '', ?)`,
+		id, heartbeatPingMessage, now,
+	); err != nil {
+		return 0, fmt.Errorf("insert heartbeat check result: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit: %w", err)
+	}
+	return id, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -1575,6 +1753,10 @@ func (s *SQLiteStore) ResetConsecutiveFails(ctx context.Context, monitorID int64
 // state and no other writer can change the row before the UPDATE (a deferred
 // transaction that read first could also fail with SQLITE_BUSY when
 // upgrading to a write lock in WAL mode).
+//
+// Every error returned before COMMIT is attempted is marked as not committed
+// (see RetryableSaveError); a COMMIT error is not, since its outcome is not
+// certain to the caller.
 func (s *SQLiteStore) SaveCheckResult(ctx context.Context, monitorID int64, result *model.CheckResult, decide func(cur MonitorCheckState) CheckStateUpdate) (MonitorCheckState, CheckStateUpdate, error) {
 	var cur MonitorCheckState
 	var upd CheckStateUpdate
@@ -1583,7 +1765,7 @@ func (s *SQLiteStore) SaveCheckResult(ctx context.Context, monitorID int64, resu
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return cur, upd, fmt.Errorf("begin tx: %w", err)
+		return cur, upd, notCommitted(fmt.Errorf("begin tx: %w", err))
 	}
 	defer tx.Rollback()
 
@@ -1593,7 +1775,7 @@ func (s *SQLiteStore) SaveCheckResult(ctx context.Context, monitorID int64, resu
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		result.MonitorID, result.Status, result.LatencyMs, result.StatusCode, result.Message, result.Region, checkedAt,
 	); err != nil {
-		return cur, upd, fmt.Errorf("insert check result: %w", err)
+		return cur, upd, notCommitted(fmt.Errorf("insert check result: %w", err))
 	}
 
 	// 2. Read the current monitor state.
@@ -1601,7 +1783,7 @@ func (s *SQLiteStore) SaveCheckResult(ctx context.Context, monitorID int64, resu
 	if err := tx.QueryRowContext(ctx,
 		"SELECT status, consecutive_fails, heartbeat_last_ping FROM monitors WHERE id = ?", monitorID,
 	).Scan(&cur.Status, &cur.ConsecutiveFails, &lastPing); err != nil {
-		return cur, upd, fmt.Errorf("read monitor state: %w", err)
+		return cur, upd, notCommitted(fmt.Errorf("read monitor state: %w", err))
 	}
 	if lastPing.Valid {
 		if t, err := time.Parse(timeFormat, lastPing.String); err == nil {
@@ -1623,10 +1805,10 @@ func (s *SQLiteStore) SaveCheckResult(ctx context.Context, monitorID int64, resu
 		WHERE id = ?`,
 		upd.Status, upd.ConsecutiveFails, now, checkedAt, checkedAt, monitorID,
 	); err != nil {
-		return cur, upd, fmt.Errorf("update monitor: %w", err)
+		return cur, upd, notCommitted(fmt.Errorf("update monitor: %w", err))
 	}
 
-	if err := tx.Commit(); err != nil {
+	if err := commitCheckResult(tx); err != nil {
 		return cur, upd, fmt.Errorf("commit: %w", err)
 	}
 	return cur, upd, nil
@@ -2513,12 +2695,18 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// InsertAlertLog records the outcome of one alert delivery. An empty
+// al.Status is stored as model.AlertStatusUnknown.
 func (s *SQLiteStore) InsertAlertLog(ctx context.Context, al *model.AlertLog) error {
+	status := al.Status
+	if status == "" {
+		status = model.AlertStatusUnknown
+	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO alert_log (monitor_id, alert_contact_id, type, message, sent_at)
-		VALUES (?, ?, ?, ?, ?)`,
+		`INSERT INTO alert_log (monitor_id, alert_contact_id, type, message, sent_at, status, detail, channel)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		al.MonitorID, al.AlertContactID, al.Type, al.Message,
-		al.SentAt.UTC().Format(timeFormat),
+		al.SentAt.UTC().Format(timeFormat), status, al.Detail, al.Channel,
 	)
 	return err
 }

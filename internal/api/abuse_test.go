@@ -837,7 +837,9 @@ func TestResendVerificationRecipientPolicy(t *testing.T) {
 	}
 	expectMail(t, mails2)
 	// Defence in depth: the sender itself skips a refused recipient.
-	h.sendVerificationEmail("root@localhost", "tok")
+	if err := h.sendVerificationEmail(context.Background(), "root@localhost", "tok"); err == nil {
+		t.Fatal("refused recipient reported as sent")
+	}
 	expectNoMail(t, mails)
 }
 
