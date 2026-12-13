@@ -121,6 +121,7 @@ The bootstrap key is stored in the database as the key named "Admin Bootstrap Ke
 
 - The Docker Compose file now publishes the port on `127.0.0.1` only and requires `ADMIN_API_KEY` (it no longer has a default).
 - Without Auth0, `ADMIN_API_KEY` no longer needs the `pong_` prefix (the other rules still apply, counted on the whole key). With Auth0 configured the prefix is still required.
+- The Docker image no longer runs the server as root: it runs as `10001:10001`, or as the owner of the data directory when that is not root. At the first start the entrypoint gives the database files written by earlier images (owned by root) to that user, so `docker compose pull && docker compose up -d` needs nothing else in the usual cases; run the check in [Data volume ownership](#data-volume-ownership) first to see what will happen to your volume or bind mount, and see that section for a custom `user:`, Kubernetes and rootless Docker. The Compose file now also runs the container with a read-only root filesystem, no capabilities beyond the four the entrypoint needs, `no-new-privileges`, `SQLITE_TMPDIR` on the data volume and a 30 s `stop_grace_period`. If you hardened your own Compose file with `cap_drop: ALL`, add `SETUID`, `SETGID`, `CHOWN` and `DAC_OVERRIDE` to `cap_add`, or the container exits at start with a message naming them (the same message also names an unmapped uid under rootless Docker or Podman as a possible cause). A `DATABASE_PATH` under `/app` itself (such as `ghm.db`), `:memory:` and `file:` URIs no longer start (see [Data volume ownership](#data-volume-ownership)).
 
 The examples below publish the port on `127.0.0.1` only. To make the API reachable from other machines, put a TLS reverse proxy (nginx, Caddy, Traefik) in front of it rather than publishing the port on all interfaces.
 
@@ -133,6 +134,7 @@ docker run -d \
   -e ADMIN_API_KEY \
   -p 127.0.0.1:8080:8080 \
   -v pong-data:/app/data \
+  --stop-timeout 30 \
   ghcr.io/getpong/pong-backend-go
 ```
 
@@ -149,7 +151,17 @@ services:
     environment:
       # Required: put ADMIN_API_KEY=pong_... in a .env file next to this file
       - ADMIN_API_KEY=${ADMIN_API_KEY:?set ADMIN_API_KEY}
+      # SQLite temporary files on the volume (the root filesystem is read-only)
+      - SQLITE_TMPDIR=/app/data/tmp
     restart: unless-stopped
+    stop_grace_period: 30s
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, SETUID, SETGID]
+    security_opt:
+      - no-new-privileges:true
 
 volumes:
   pong-data:
@@ -165,6 +177,36 @@ docker compose up -d
 ```
 
 An `ADMIN_API_KEY` exported in your shell takes precedence over `.env` (run `unset ADMIN_API_KEY` if you followed the Docker example in the same shell).
+
+### Data volume ownership
+
+The container starts as root only for its entrypoint, which then runs the server, as PID 1 (so it receives `SIGTERM` directly), as the owner of the database directory (the directory of `DATABASE_PATH`, `/app/data` by default):
+
+- **Directory owned by root** (a named volume or bind mount written by earlier images, which ran as root, or a new bind mount created by Docker): the server runs as `10001:10001` (`pong`). If that user cannot use the directory, it is given to `10001:10001`, but only if it is on a mounted volume (not the container's own filesystem) and is empty (apart from `lost+found`) or holds the database file; a root-owned directory with other content, or whose content root cannot list, (for example `/srv` or a home directory mounted by mistake) is refused and nothing is changed.
+- **Directory owned by another uid** (for example `1000`, after `mkdir ~/pong-data` as the deploy user, or `65534` on NFS with `root_squash` or a NAS share): the directory is not changed, and the server runs as that uid, with the directory's group (or, if that group is root's, the gid equal to the uid). The uid needs no account in the image. If the directory is not writable by its own owner (for example mode `500`), the container exits and changes nothing.
+
+In both cases the database file and its `-wal`, `-shm` and `-journal` files are given to the server's uid and gid if they are owned by root and it cannot use them (as earlier images left them), and `SQLITE_TMPDIR`, if set, is created as that user. A root-owned file the server's user can already read and write (for example mode `666`) is left as it is; if `chown` is refused (NFS with `root_squash`), the container exits with the command to run on the host. A symlinked database is followed: the target's directory and the target's `-wal`, `-shm` and `-journal` are the ones checked, as SQLite uses them. Nothing else is ever changed, nothing recursively, and every change is logged (`pong-entrypoint: changing the owner of ...`), as is the uid the server runs as when it is not 10001 (`pong-entrypoint: running the server as uid ...`). Whenever the server's user still cannot use a path, the container exits before the server starts with `pong-entrypoint: the server cannot read and write these paths ...`, the paths and the command to run on the host (`chown <uid>:<gid> ...` or `chmod u+rw ...`; the paths are as the container sees them, so apply them to the mounted host directory).
+
+**Check before you upgrade.** See who owns the data directory and files:
+
+```bash
+# named volume; Compose names it <project>_app-data (find it with: docker volume ls)
+docker run --rm --entrypoint ls -v pong-data:/data ghcr.io/getpong/pong-backend-go -lan /data
+# bind mount
+ls -lan /srv/pong
+```
+
+- `.` owned by `0` (root): the directory and root-owned database files go to `10001:10001`, provided the directory is empty or holds `ghm.db` and is a mounted volume; the server runs as 10001. On a bind mount, the host directory itself then belongs to uid 10001. Its group becomes 10001 too, so a group that had access (for example `root:1000` with mode `0775`) loses it.
+- `.` owned by another uid `X`: the directory stays as it is; root-owned `ghm.db*` files become `X`'s, the server runs as `X`. It must be writable by `X` (`drwx` for the owner).
+- Database files owned by some other non-root uid that the server's user cannot write: not changed; the container exits with the `chown` command to run.
+
+Other setups:
+
+- **Custom user** (`--user`, Compose `user:`): the entrypoint changes nothing and runs the server as that user; if a path is not usable by it, the container exits with the error above (for example after switching `--user` on data that an earlier start handed to another uid: give it back with the `chown` the error shows, or drop `--user`).
+- **Kubernetes**: set `runAsUser: 10001`, `runAsGroup: 10001` and `fsGroup: 10001` in the pod's `securityContext` (`runAsNonRoot: true` needs `runAsUser`, the image's default user is root). For volume types that support `fsGroup` (not `hostPath`, and not NFS), the kubelet then makes the volume group-writable for 10001 and the entrypoint only checks it. Otherwise, a volume written by the earlier root image must be chowned once (for example by an init container running `chown -R 10001:10001` on it). With `readOnlyRootFilesystem: true`, set `SQLITE_TMPDIR` to a directory on the volume (such as `/app/data/tmp`), as the Compose file does.
+- **Capabilities and user namespaces**: the entrypoint needs `SETUID` and `SETGID` to start the server as another user, and `CHOWN` and `DAC_OVERRIDE` to hand over data from earlier images. A Compose file or `docker run` with `cap_drop: ALL` (`--cap-drop ALL`) must add these four (`cap_add`), as the Compose file in this repository does. With rootless Docker or Podman (or another user namespace), the uid the server runs as (10001, or the directory's owner) must also be inside the subordinate uid range mapped into the container (`/etc/subuid`, `/etc/subgid`; the default 65536-wide range covers 10001). Either problem makes the container exit with `pong-entrypoint: cannot switch to uid ...`, naming both causes.
+
+These configurations started with earlier images (as root) and now exit at once with an explicit message: a `DATABASE_PATH` directly under `/app` or relative to it without a directory of its own (such as `ghm.db`), a database in a new directory on the container's own filesystem (no volume mounted there, such as `/srv/ghm.db`), and `:memory:` or `file:` URIs (their directory is `/app`, which belongs to root and is not a volume). Use a path on a volume, such as the default `data/ghm.db`. `SQLITE_TMPDIR` should likewise be a directory of its own on a volume (the Compose file uses `/app/data/tmp`).
 
 ### Build from Source
 

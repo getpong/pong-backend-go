@@ -22,7 +22,10 @@ func TestSenderRefusesBlockedDestinations(t *testing.T) {
 	defer srv.Close()
 
 	for name, s := range map[string]*HTTPSender{"strict": NewHTTPSender(netguard.Strict()), "nil guard": NewHTTPSender(nil)} {
-		for _, url := range []string{srv.URL, "http://169.254.169.254/latest", "http://[::1]:9/", "http://localhost:9/"} {
+		// "localhost" is covered below with a pinned resolver: a strict guard
+		// looks up "localhost." (rooted), which Go does not match against
+		// /etc/hosts, so here the outcome would depend on the machine's DNS.
+		for _, url := range []string{srv.URL, "http://169.254.169.254/latest", "http://[::1]:9/"} {
 			if err := s.SendWebhook(context.Background(), url, testEvent(1)); !errors.Is(err, netguard.ErrBlockedDestination) {
 				t.Fatalf("%s webhook to %s: err = %v, want ErrBlockedDestination", name, url, err)
 			}
@@ -37,6 +40,29 @@ func TestSenderRefusesBlockedDestinations(t *testing.T) {
 
 	if err := permissiveSender().SendWebhook(context.Background(), srv.URL, testEvent(1)); err != nil {
 		t.Fatalf("permissive webhook: %v", err)
+	}
+}
+
+// TestSenderRefusesLocalhost checks that a "localhost" destination is refused
+// once resolved, without depending on the machine's resolver: the name is
+// answered with loopback addresses by a pinned fake DNS server. 127.0.0.1 is
+// allowed only so that the fake server itself can be reached; localhost
+// resolves to other loopback addresses, which stay refused.
+func TestSenderRefusesLocalhost(t *testing.T) {
+	dns := fakedns.Start(t, map[string]fakedns.Records{
+		"localhost": {A: []string{"127.0.0.2", "::1"}},
+	})
+	s := NewHTTPSender(netguard.NewWithOptions(netguard.Options{
+		Exceptions: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+		Resolvers:  []netip.AddrPort{dns.AddrPort()},
+	}))
+	for _, send := range []func(context.Context, string, model.StateChangeEvent) error{s.SendWebhook, s.SendSlack} {
+		if err := send(context.Background(), "http://localhost:9/", testEvent(1)); !errors.Is(err, netguard.ErrBlockedDestination) {
+			t.Fatalf("send to localhost: err = %v, want ErrBlockedDestination", err)
+		}
+	}
+	if names := dns.Names(); len(names) != 1 || names[0] != "localhost." {
+		t.Fatalf("names queried = %q, want only %q", names, "localhost.")
 	}
 }
 

@@ -22,7 +22,29 @@ services:
       # overrides .env. Removing it does not work without Auth0; see
       # "Admin API key" in README.md.
       - ADMIN_API_KEY=${ADMIN_API_KEY:?set ADMIN_API_KEY to pong_ followed by the output of openssl rand -hex 24 (the pong_ prefix is required with Auth0, recommended otherwise)}
+      # SQLite temporary files (large sorts; the 008 migration can need several
+      # hundred MB) go to the data volume, since the root filesystem is read-only.
+      - SQLITE_TMPDIR=/app/data/tmp
     restart: unless-stopped
+    # A clean shutdown can take up to about 25 s (Docker's default is 10 s).
+    stop_grace_period: 30s
+    # Hardening. The entrypoint starts as root only to give data created by
+    # earlier images (which ran as root) to the server's user (CHOWN,
+    # DAC_OVERRIDE) and to switch to it (SETUID, SETGID): 10001, or the owner of
+    # the data directory if that is not root. The server itself has no
+    # capabilities. See "Data volume ownership" in README.md.
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
 
 volumes:
   app-data:

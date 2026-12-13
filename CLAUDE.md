@@ -31,6 +31,8 @@ Uptime/health monitoring REST API built in Go.
 - `internal/config/` — env var parsing
 - `internal/checker/pruner.go` — data pruning loop for check results and alert logs (batched deletes in `internal/store/sqlite.go`)
 - `migrations/` — SQL migration files
+- `scripts/docker-entrypoint.sh` — container entrypoint (POSIX sh, busybox): runs the server as the DB directory's owner (10001 when root-owned), handing root-owned DB files to it, then execs the server
+- `.github/workflows/docker.yml` — CI on push to `main`: gofmt check, `go vet`, `go test -race`, then (only if they pass) multi-arch image build and push to ghcr.io
 
 ## API Routes
 
@@ -54,6 +56,7 @@ Routes are defined in `internal/api/router.go`.
 - `go vet ./...` — lint
 - `go run ./cmd/server` — run (requires AUTH0_DOMAIN, AUTH0_AUDIENCE env vars)
 - `docker build -t ghm .` — build Docker image
+- `gofmt -l .` — must print nothing (CI fails otherwise)
 
 ## Key Design Decisions
 
@@ -78,6 +81,7 @@ Routes are defined in `internal/api/router.go`.
 - Public status page figure cache (`internal/api/statuscache.go`): per (monitor, page owner) 24h uptime + 90-day timeline, TTL 30s, max 1024 entries (expired first, then oldest), stamped with the UTC day the computation started (the `statusFiguresTicket` from `get`, so figures computed just before midnight are not served after it), dropped at a new UTC day and by `forget` on history reset (`MonitorHandler.onHistoryReset`, wired in the router; a generation counter keeps figures computed during a reset from being stored). Only figures are cached, never the page, monitor list or rendered HTML, and they are computed/served only after the password check. `GetUptimePercentage` (24h) still reads raw rows (~0.15 ms for a 5-min monitor, a few ms for 10-s intervals); the cache bounds it to once per monitor per TTL
 - Do not hold a `rows` cursor open while running another query on `s.db` (e.g. `ListMonitors`, `ListStatusPages`, `GetUserIDByAPIKey` read all rows, close, then query again): with a bounded pool, concurrent calls deadlock
 - Shutdown: HTTP drain up to 10s, then up to 10s (`componentStopTimeout`) for scheduler, alerter, pruner, checkpointer; normally they stop and the DB is closed. Only if they have not stopped by then does main log an error and `os.Exit(1)` without closing the DB (`db.Close` would wait for their in-flight queries)
+- Docker image: the container starts as root; `scripts/docker-entrypoint.sh` (POSIX sh, busybox) runs the server, via util-linux `setpriv --clear-groups --no-new-privs` and `exec` (PID 1, gets SIGTERM), as the owner of the DB directory: root-owned -> `10001:10001` (`pong`), the directory handed over only if unusable by 10001, on a mount other than `/` per `/proc/self/mountinfo` (allowed if undeterminable) and empty or holding the DB; owned by uid X -> X and the directory's gid (X if gid 0), directory never changed. Root-owned `ghm.db`/`-wal`/`-shm`/`-journal` the server user cannot use are chowned to it (never anything else, never recursively, all logged); `SQLITE_TMPDIR` created as that user. Plans every change first and changes nothing on refusal; any path still unusable = exit 1 with the paths and the host command. Started as non-root (`--user`, `user:`, `runAsUser`) it changes nothing. Dockerfile checks at build time (no emulated syscalls) that `setpriv` is util-linux's with `--reuid/--regid/--clear-groups/--no-new-privs`. `docker-compose.yml`: read-only root fs, `SQLITE_TMPDIR=/app/data/tmp`, `cap_drop: ALL` + CHOWN/DAC_OVERRIDE/SETUID/SETGID (entrypoint only; the server has no capabilities), `no-new-privileges`, `stop_grace_period: 30s`. No image HEALTHCHECK (every request is logged; a check would also count a long migration as unhealthy)
 - Plan limits enforced when `ENFORCE_PLAN_LIMITS=true` (monitor count, min interval, contact count)
 - Auth0 is optional: set `ADMIN_API_KEY` for API-key-only mode (self-hosted)
 - HTTP server limits are constants in `cmd/server/main.go` (read header 10s, read 30s, write 60s, idle 120s, 64 KiB headers); the write timeout must stay above the slowest handler (contact test button, up to ~15s SMTP)

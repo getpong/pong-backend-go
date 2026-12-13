@@ -3,37 +3,37 @@ package model
 import "time"
 
 type User struct {
-	ID              int64     `json:"id"`
-	OAuthSub        string    `json:"oauth_sub"`
-	Email           string    `json:"email"`
-	IsAdmin         bool      `json:"is_admin"`
-	Plan            string    `json:"plan"`
-	TotalMonitors   int       `json:"total_monitors,omitempty"`
-	ActiveMonitors  int       `json:"active_monitors,omitempty"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	ID             int64     `json:"id"`
+	OAuthSub       string    `json:"oauth_sub"`
+	Email          string    `json:"email"`
+	IsAdmin        bool      `json:"is_admin"`
+	Plan           string    `json:"plan"`
+	TotalMonitors  int       `json:"total_monitors,omitempty"`
+	ActiveMonitors int       `json:"active_monitors,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
 }
 
 type Monitor struct {
-	ID              int64      `json:"id"`
-	UserID          int64      `json:"user_id"`
-	Name            string     `json:"name"`
-	Type            string     `json:"type"`
-	Target          string     `json:"target"`
-	IntervalSecs    int        `json:"interval_secs"`
-	TimeoutSecs     int        `json:"timeout_secs"`
-	Keyword         string     `json:"keyword,omitempty"`
-	KeywordType     string     `json:"keyword_type,omitempty"`
-	KeywordMatch    string     `json:"keyword_match,omitempty"`
-	ExpectedStatus  int        `json:"expected_status,omitempty"`
-	LatencyWarnMs     int        `json:"latency_warn_ms,omitempty"`
-	ConfirmationCount int        `json:"confirmation_count"`
-	ConsecutiveFails  int        `json:"consecutive_fails"`
-	HeartbeatToken    string     `json:"heartbeat_token,omitempty"`
-	HeartbeatSecret   string     `json:"heartbeat_secret,omitempty"`
-	HeartbeatLastPing *time.Time `json:"heartbeat_last_ping,omitempty"`
-	SSLWarnDays       int        `json:"ssl_warn_days,omitempty"`
-	SSLExpiryAt       *time.Time `json:"ssl_expiry_at,omitempty"`
+	ID                 int64      `json:"id"`
+	UserID             int64      `json:"user_id"`
+	Name               string     `json:"name"`
+	Type               string     `json:"type"`
+	Target             string     `json:"target"`
+	IntervalSecs       int        `json:"interval_secs"`
+	TimeoutSecs        int        `json:"timeout_secs"`
+	Keyword            string     `json:"keyword,omitempty"`
+	KeywordType        string     `json:"keyword_type,omitempty"`
+	KeywordMatch       string     `json:"keyword_match,omitempty"`
+	ExpectedStatus     int        `json:"expected_status,omitempty"`
+	LatencyWarnMs      int        `json:"latency_warn_ms,omitempty"`
+	ConfirmationCount  int        `json:"confirmation_count"`
+	ConsecutiveFails   int        `json:"consecutive_fails"`
+	HeartbeatToken     string     `json:"heartbeat_token,omitempty"`
+	HeartbeatSecret    string     `json:"heartbeat_secret,omitempty"`
+	HeartbeatLastPing  *time.Time `json:"heartbeat_last_ping,omitempty"`
+	SSLWarnDays        int        `json:"ssl_warn_days,omitempty"`
+	SSLExpiryAt        *time.Time `json:"ssl_expiry_at,omitempty"`
 	Protocol           string     `json:"protocol,omitempty"`
 	HttpAuthType       string     `json:"http_auth_type,omitempty"`
 	HttpAuth           string     `json:"-"`
@@ -41,12 +41,12 @@ type Monitor struct {
 	DnsRecordType      string     `json:"dns_record_type,omitempty"`
 	DnsExpectedValue   string     `json:"dns_expected_value,omitempty"`
 	DnsResolver        string     `json:"dns_resolver,omitempty"`
-	Enabled           bool       `json:"enabled"`
-	Status          string     `json:"status"`
-	LastCheckedAt   *time.Time `json:"last_checked_at,omitempty"`
-	CreatedAt       time.Time  `json:"created_at"`
-	UpdatedAt       time.Time  `json:"updated_at"`
-	AlertContactIDs []int64    `json:"alert_contact_ids,omitempty"`
+	Enabled            bool       `json:"enabled"`
+	Status             string     `json:"status"`
+	LastCheckedAt      *time.Time `json:"last_checked_at,omitempty"`
+	CreatedAt          time.Time  `json:"created_at"`
+	UpdatedAt          time.Time  `json:"updated_at"`
+	AlertContactIDs    []int64    `json:"alert_contact_ids,omitempty"`
 }
 
 type StatusPage struct {
@@ -100,7 +100,7 @@ type StateChangeEvent struct {
 }
 
 type DailyUptime struct {
-	Date        string  `json:"date"`         // "2026-03-29"
+	Date        string  `json:"date"` // "2026-03-29"
 	Percentage  float64 `json:"percentage"`
 	TotalChecks int     `json:"total_checks"`
 }
