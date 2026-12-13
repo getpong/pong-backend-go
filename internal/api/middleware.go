@@ -595,7 +595,9 @@ func (sr *statusRecorder) WriteHeader(code int) {
 	sr.ResponseWriter.WriteHeader(code)
 }
 
-// LoggingMiddleware logs method, path, status code, and duration.
+// LoggingMiddleware logs method, path, status code, and duration. The path is
+// passed through logPath, which hides the tokens of public URLs; the query
+// string is never logged.
 func LoggingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -603,7 +605,7 @@ func LoggingMiddleware(next http.Handler) http.Handler {
 		next.ServeHTTP(rec, r)
 		slog.Info("request",
 			"method", r.Method,
-			"path", r.URL.Path,
+			"path", logPath(r.URL.Path),
 			"status", rec.statusCode,
 			"duration", time.Since(start),
 		)

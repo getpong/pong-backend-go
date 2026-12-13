@@ -368,15 +368,25 @@ func (h *MonitorHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Plan limit checks.
+	// Plan limit checks. The count checked here gives an early answer; the
+	// insert checks it again atomically (CreateMonitorWithinLimit), so
+	// concurrent creations cannot exceed it.
+	var plan string
+	var limits config.PlanLimits
 	if h.cfg.EnforcePlanLimits {
-		plan, _ := h.store.GetUserPlan(r.Context(), userID)
-		limits := config.GetPlanLimits(plan)
+		var ok bool
+		if plan, limits, ok = h.planLimits(w, r, userID); !ok {
+			return
+		}
 
 		if limits.MaxMonitors >= 0 {
-			count, _ := h.store.CountMonitors(r.Context(), userID)
+			count, err := h.store.CountMonitors(r.Context(), userID)
+			if err != nil {
+				respondError(w, http.StatusInternalServerError, "failed to count monitors")
+				return
+			}
 			if count >= limits.MaxMonitors {
-				respondError(w, http.StatusForbidden, fmt.Sprintf("monitor limit reached (%d/%d on %s plan)", count, limits.MaxMonitors, plan))
+				respondMonitorLimit(w, count, limits.MaxMonitors, plan)
 				return
 			}
 		}
@@ -512,13 +522,41 @@ func (h *MonitorHandler) Create(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	created, err := h.store.CreateMonitor(r.Context(), mon)
+	var created *model.Monitor
+	var err error
+	if h.cfg.EnforcePlanLimits {
+		created, err = h.store.CreateMonitorWithinLimit(r.Context(), mon, limits.MaxMonitors)
+	} else {
+		created, err = h.store.CreateMonitor(r.Context(), mon)
+	}
+	if errors.Is(err, store.ErrPlanLimit) {
+		// Lost a race with a concurrent creation.
+		count, _ := h.store.CountMonitors(r.Context(), userID)
+		respondMonitorLimit(w, count, limits.MaxMonitors, plan)
+		return
+	}
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to create monitor")
 		return
 	}
 
 	respondJSON(w, http.StatusCreated, created)
+}
+
+// planLimits returns the user's plan and its limits, or writes a 500 and
+// returns false when the plan cannot be read (refusing is safer than
+// guessing, and the default "free" would show a misleading message).
+func (h *MonitorHandler) planLimits(w http.ResponseWriter, r *http.Request, userID int64) (string, config.PlanLimits, bool) {
+	plan, err := h.store.GetUserPlan(r.Context(), userID)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to read plan")
+		return "", config.PlanLimits{}, false
+	}
+	return plan, config.GetPlanLimits(plan), true
+}
+
+func respondMonitorLimit(w http.ResponseWriter, count, max int, plan string) {
+	respondError(w, http.StatusForbidden, fmt.Sprintf("monitor limit reached (%d/%d on %s plan)", count, max, plan))
 }
 
 // Get returns a single monitor by ID for the authenticated user.
@@ -796,10 +834,14 @@ func (h *MonitorHandler) Update(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Plan limit check on interval.
-	if h.cfg.EnforcePlanLimits && req.IntervalSecs != nil {
-		plan, _ := h.store.GetUserPlan(r.Context(), userID)
-		limits := config.GetPlanLimits(plan)
+	// Plan limit check on interval: any new interval must satisfy the plan.
+	// An unchanged one is left alone (like timing above), so a monitor whose
+	// stored interval predates the plan can still be renamed or edited.
+	if h.cfg.EnforcePlanLimits && existing.IntervalSecs != storedInterval {
+		plan, limits, ok := h.planLimits(w, r, userID)
+		if !ok {
+			return
+		}
 		if existing.IntervalSecs < limits.MinInterval {
 			respondError(w, http.StatusForbidden, fmt.Sprintf("minimum interval is %ds on %s plan", limits.MinInterval, plan))
 			return
@@ -860,11 +902,42 @@ func (h *MonitorHandler) Resume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.store.SetMonitorEnabled(r.Context(), id, userID, true); err != nil {
-		respondError(w, http.StatusNotFound, "monitor not found")
+	if !h.cfg.EnforcePlanLimits {
+		if err := h.store.SetMonitorEnabled(r.Context(), id, userID, true); err != nil {
+			respondError(w, http.StatusNotFound, "monitor not found")
+			return
+		}
+		respondJSON(w, http.StatusOK, map[string]any{"enabled": true})
 		return
 	}
 
+	// With plan limits, a paused monitor resumes only if its interval meets
+	// the plan's minimum and fewer than MaxMonitors of the user's monitors
+	// are enabled. A user is normally within the count (paused monitors count
+	// when creating), so this only bites after a plan downgrade: the user can
+	// keep at most MaxMonitors running.
+	mon, err := h.store.GetMonitor(r.Context(), id, userID)
+	if err != nil {
+		respondError(w, http.StatusNotFound, "monitor not found")
+		return
+	}
+	plan, limits, ok := h.planLimits(w, r, userID)
+	if !ok {
+		return
+	}
+	if !mon.Enabled && mon.IntervalSecs < limits.MinInterval {
+		respondError(w, http.StatusForbidden, fmt.Sprintf("minimum interval is %ds on %s plan: raise interval_secs before resuming", limits.MinInterval, plan))
+		return
+	}
+	err = h.store.ResumeMonitorWithinLimit(r.Context(), id, userID, limits.MaxMonitors)
+	if errors.Is(err, store.ErrPlanLimit) {
+		respondError(w, http.StatusForbidden, fmt.Sprintf("active monitor limit reached (at most %d on %s plan): pause or delete another monitor first", limits.MaxMonitors, plan))
+		return
+	}
+	if err != nil {
+		respondError(w, http.StatusNotFound, "monitor not found")
+		return
+	}
 	respondJSON(w, http.StatusOK, map[string]any{"enabled": true})
 }
 

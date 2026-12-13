@@ -118,8 +118,10 @@ func main() {
 		"private_targets_allowed", allowPrivate,
 		"reason", cfg.PrivateTargetsReason(),
 		"tenant_dns_resolvers", resolvers,
+		"tenant_dns_resolvers_source", cfg.TenantDNSResolversSource,
 		"extra_blocked_cidrs", blocked,
 	)
+	logHTTPPolicy(cfg)
 	// Email contacts: whether new or changed addresses must confirm before
 	// receiving anything (decided once from config, like the policy above).
 	slog.Info("email verification policy",
@@ -136,7 +138,7 @@ func main() {
 			"sender", cfg.SMTPFrom)
 	}
 	if !allowPrivate && len(cfg.TenantDNSResolvers) == 0 {
-		slog.Warn("TENANT_DNS_RESOLVERS is not set: tenant checks and alerts resolve names with the server's own resolver; " +
+		slog.Warn("TENANT_DNS_RESOLVERS=system: tenant checks and alerts resolve names with the server's own resolver; " +
 			"if it is an internal (split-horizon) resolver, tenants may observe records of names only it can resolve " +
 			"(e.g. TXT records in DNS monitors, internal services on public addresses); " +
 			"set TENANT_DNS_RESOLVERS to public resolvers (e.g. 1.1.1.1,8.8.8.8) to close this")
@@ -150,6 +152,9 @@ func main() {
 		slog.Warn("BLOCKED_TARGET_CIDRS is ignored because private targets are allowed")
 	}
 	guard := cfg.Guard()
+	if cfg.TenantDNSResolversSource == config.TenantDNSDefault {
+		go probeTenantResolvers(ctx, guard.Resolver(), tenantResolverProbeTimeout)
+	}
 
 	httpChecker := checker.NewHTTPChecker(guard, db.DecryptMonitorAuth)
 	sched := checker.NewScheduler(db, guard, httpChecker, alertCh, cfg.WorkerCount, cfg.CheckTickSeconds)

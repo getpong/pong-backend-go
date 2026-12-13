@@ -11,7 +11,8 @@ func setEnv(t *testing.T, kv map[string]string) {
 	t.Helper()
 	for _, k := range []string{"AUTH0_DOMAIN", "AUTH0_AUDIENCE", "ADMIN_API_KEY", "ALLOW_PRIVATE_TARGETS",
 		"TENANT_DNS_RESOLVERS", "BLOCKED_TARGET_CIDRS", "ENCRYPTION_KEY", "WORKER_COUNT", "CHECK_TICK_SECONDS",
-		"RETENTION_DAYS", "TRUSTED_PROXY_HOPS", "SQLITE_SYNCHRONOUS"} {
+		"RETENTION_DAYS", "TRUSTED_PROXY_HOPS", "SQLITE_SYNCHRONOUS",
+		"CORS_ALLOWED_ORIGINS", "USER_RATE_LIMIT", "USER_RATE_BURST", "USER_MAX_CONCURRENT"} {
 		t.Setenv(k, "")
 	}
 	for k, v := range kv {
@@ -82,7 +83,14 @@ func TestTenantDNSResolversValidation(t *testing.T) {
 		wantErr string
 		want    []string
 	}{
-		{"unset", strict, "", nil},
+		{"unset", strict, "", []string{"8.8.8.8:53", "1.1.1.1:53"}},
+		{"unset when permissive", permissive, "", nil},
+		{"system in strict", with(strict, "TENANT_DNS_RESOLVERS", " System "), "", nil},
+		{"system when permissive", with(permissive, "TENANT_DNS_RESOLVERS", "system"), "", nil},
+		{"unset with override false", with(permissive, "ALLOW_PRIVATE_TARGETS", "false"), "", []string{"8.8.8.8:53", "1.1.1.1:53"}},
+		{"unset with override true", with(strict, "ALLOW_PRIVATE_TARGETS", "true"), "", nil},
+		{"default blocked by operator", with(strict, "BLOCKED_TARGET_CIDRS", "1.1.1.0/24"), "default TENANT_DNS_RESOLVERS", nil},
+		{"system ignores blocked", with(strict, "TENANT_DNS_RESOLVERS", "system", "BLOCKED_TARGET_CIDRS", "1.1.1.0/24"), "", nil},
 		{"public list", with(strict, "TENANT_DNS_RESOLVERS", "1.1.1.1, 8.8.8.8:53,[2606:4700:4700::1111]:53"), "", []string{"1.1.1.1:53", "8.8.8.8:53", "[2606:4700:4700::1111]:53"}},
 		{"hostname", with(strict, "TENANT_DNS_RESOLVERS", "dns.google"), "invalid TENANT_DNS_RESOLVERS", nil},
 		{"bad port", with(strict, "TENANT_DNS_RESOLVERS", "1.1.1.1:99999"), "invalid TENANT_DNS_RESOLVERS", nil},

@@ -45,6 +45,10 @@ func (f *fakeMonitorStore) CreateMonitor(ctx context.Context, m *model.Monitor) 
 	return &c, nil
 }
 
+func (f *fakeMonitorStore) CreateMonitorWithinLimit(ctx context.Context, m *model.Monitor, _ int) (*model.Monitor, error) {
+	return f.CreateMonitor(ctx, m)
+}
+
 func (f *fakeMonitorStore) GetMonitor(ctx context.Context, id, userID int64) (*model.Monitor, error) {
 	c := *f.existing
 	return &c, nil

@@ -25,6 +25,14 @@ services:
       # SQLite temporary files (large sorts; the 008 migration can need several
       # hundred MB) go to the data volume, since the root filesystem is read-only.
       - SQLITE_TMPDIR=/app/data/tmp
+      # With Auth0 and a web app on another origin, restrict browser access:
+      # - CORS_ALLOWED_ORIGINS=https://app.example.com
+      # Per-user limits (on by default only with Auth0; 0 disables):
+      # - USER_RATE_LIMIT=1200
+      # - USER_MAX_CONCURRENT=10
+      # Tenant DNS: 8.8.8.8,1.1.1.1 by default when private targets are
+      # refused; "system" uses the host's resolver:
+      # - TENANT_DNS_RESOLVERS=system
     restart: unless-stopped
     # A clean shutdown can take up to about 25 s (Docker's default is 10 s).
     stop_grace_period: 30s

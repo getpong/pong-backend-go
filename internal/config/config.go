@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -59,6 +60,36 @@ type Config struct {
 	// SMTPFromDefaulted is true when SMTP_HOST is set without SMTP_FROM and
 	// SMTPFrom holds the fallback sender (see resolveSMTPSenders).
 	SMTPFromDefaulted bool
+	// TenantDNSResolversSource says where TenantDNSResolvers comes from:
+	// TenantDNSFromEnv, TenantDNSDefault or TenantDNSSystem.
+	TenantDNSResolversSource string
+	// CORSAllowedOrigins is CORS_ALLOWED_ORIGINS, normalised
+	// ("scheme://host[:port]"). Nil when the variable is unset or "*": every
+	// origin is allowed (CORSAnyOrigin).
+	CORSAllowedOrigins []string
+	// CORSOriginsSet is true when CORS_ALLOWED_ORIGINS is set (also to "*").
+	CORSOriginsSet bool
+	// UserRateLimit, UserRateBurst and UserMaxConcurrent bound the
+	// authenticated API per user (USER_RATE_LIMIT requests per minute,
+	// USER_RATE_BURST, USER_MAX_CONCURRENT in-flight requests); 0 disables
+	// the corresponding limit. See loadUserLimits for the defaults.
+	UserRateLimit     int
+	UserRateBurst     int
+	UserMaxConcurrent int
+}
+
+// Where the effective tenant DNS resolvers come from.
+const (
+	TenantDNSFromEnv = "set by TENANT_DNS_RESOLVERS"
+	TenantDNSDefault = "default when private targets are not allowed"
+	TenantDNSSystem  = "system resolver"
+)
+
+// DefaultTenantDNSResolvers are used for tenant lookups when private targets
+// are not allowed and TENANT_DNS_RESOLVERS is unset.
+var DefaultTenantDNSResolvers = []netip.AddrPort{
+	netip.MustParseAddrPort("8.8.8.8:53"),
+	netip.MustParseAddrPort("1.1.1.1:53"),
 }
 
 func Load() (*Config, error) {
@@ -169,7 +200,11 @@ func Load() (*Config, error) {
 		cfg.BlockedTargetCIDRs = prefixes
 	}
 
-	if v := os.Getenv("TENANT_DNS_RESOLVERS"); v != "" {
+	if v := os.Getenv("TENANT_DNS_RESOLVERS"); strings.EqualFold(strings.TrimSpace(v), "system") {
+		// Explicit opt-out: the server's own resolver (the behaviour of
+		// earlier versions when the variable was unset).
+		cfg.TenantDNSResolversSource = TenantDNSSystem
+	} else if v != "" {
 		resolvers, err := netguard.ParseResolvers(v)
 		if err != nil {
 			return nil, fmt.Errorf("invalid TENANT_DNS_RESOLVERS: %w", err)
@@ -178,12 +213,190 @@ func Load() (*Config, error) {
 			return nil, fmt.Errorf("invalid TENANT_DNS_RESOLVERS %q: no resolver address", v)
 		}
 		cfg.TenantDNSResolvers = resolvers
+		cfg.TenantDNSResolversSource = TenantDNSFromEnv
+	} else if !cfg.AllowPrivateTargets() {
+		// Strict: public resolvers by default, so names only the server's
+		// (possibly internal) resolver knows stay invisible to tenants.
+		// Permissive (self-hosted) keeps the system resolver, which may be
+		// the only one that knows the internal names being monitored.
+		cfg.TenantDNSResolvers = slices.Clone(DefaultTenantDNSResolvers)
+		cfg.TenantDNSResolversSource = TenantDNSDefault
+	} else {
+		cfg.TenantDNSResolversSource = TenantDNSSystem
 	}
 	if err := cfg.validateTenantDNSResolvers(); err != nil {
 		return nil, err
 	}
 
+	if err := cfg.loadCORSOrigins(); err != nil {
+		return nil, err
+	}
+	if err := cfg.loadUserLimits(); err != nil {
+		return nil, err
+	}
+
 	return cfg, nil
+}
+
+// loadCORSOrigins parses CORS_ALLOWED_ORIGINS: a comma-separated list of
+// origins ("https://app.example.com", "http://localhost:4200"), or "*" for
+// any origin. Unset keeps the behaviour of earlier versions (any origin).
+// Each origin must be http or https with a host and nothing else (no path,
+// query, fragment, user info or wildcard); a trailing "/" and a default port
+// are dropped and scheme and host are lower-cased, matching the Origin header
+// browsers send. Invalid values stop startup.
+func (c *Config) loadCORSOrigins() error {
+	v, set := os.LookupEnv("CORS_ALLOWED_ORIGINS")
+	if !set || v == "" {
+		return nil
+	}
+	c.CORSOriginsSet = true
+	if strings.TrimSpace(v) == "*" {
+		return nil
+	}
+	seen := map[string]bool{}
+	for _, part := range strings.Split(v, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		o, err := NormalizeOrigin(part)
+		if err != nil {
+			return fmt.Errorf("invalid CORS_ALLOWED_ORIGINS entry %q: %w", part, err)
+		}
+		if !seen[o] {
+			seen[o] = true
+			c.CORSAllowedOrigins = append(c.CORSAllowedOrigins, o)
+		}
+	}
+	if len(c.CORSAllowedOrigins) == 0 {
+		return fmt.Errorf("invalid CORS_ALLOWED_ORIGINS %q: no origin (use \"*\" to allow any origin)", v)
+	}
+	return nil
+}
+
+// NormalizeOrigin validates an origin from the configuration and returns it
+// in the form browsers send in the Origin header.
+func NormalizeOrigin(s string) (string, error) {
+	if s == "*" {
+		return "", errors.New(`"*" must be the only value`)
+	}
+	if strings.Contains(s, "*") {
+		return "", errors.New("wildcards are not supported: list each origin")
+	}
+	u, err := url.Parse(strings.TrimSuffix(s, "/"))
+	if err != nil {
+		return "", errors.New("not a URL")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", errors.New("must start with http:// or https://")
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return "", errors.New("missing host")
+	}
+	if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" || strings.HasSuffix(u.Host, ":") ||
+		strings.ContainsAny(s, "?#") {
+		return "", errors.New("must be scheme://host[:port] only, without path, query or user info")
+	}
+	host := strings.ToLower(u.Hostname())
+	for _, r := range host {
+		if r > 0x7e || r <= 0x20 {
+			return "", errors.New("host must be ASCII (use the xn-- form of an internationalised domain)")
+		}
+	}
+	port := u.Port()
+	if port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return "", errors.New("invalid port")
+		}
+		if (scheme == "http" && n == 80) || (scheme == "https" && n == 443) {
+			port = ""
+		} else {
+			port = strconv.Itoa(n)
+		}
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		return scheme + "://" + host + ":" + port, nil
+	}
+	return scheme + "://" + host, nil
+}
+
+// CORSAnyOrigin reports whether every origin may call the authenticated API
+// (CORS_ALLOWED_ORIGINS unset or "*").
+func (c *Config) CORSAnyOrigin() bool {
+	return len(c.CORSAllowedOrigins) == 0
+}
+
+// Per-user limits on the authenticated API, used when Auth0 is configured
+// (also partially, as for AllowPrivateTargets) and the variables are unset.
+// Pure API-key-only (self-hosted) mode has no per-user limit by default.
+const (
+	// DefaultUserRateLimit is the sustained rate, per minute (20/s).
+	DefaultUserRateLimit = 1200
+	// DefaultUserRateBurst covers a script creating or updating a thousand
+	// monitors in a row at full speed.
+	DefaultUserRateBurst = 1000
+	// DefaultUserMaxConcurrent is the number of requests of one user being
+	// served at the same time.
+	DefaultUserMaxConcurrent = 10
+)
+
+// Upper bounds of the per-user limit variables. Far above any useful value,
+// they keep the derived limiter parameters valid: the refill interval
+// (time.Minute / USER_RATE_LIMIT) stays at least 60 microseconds and the idle
+// time of a bucket (interval * burst) stays far below time.Duration's range.
+const (
+	MaxUserRateLimit     = 1_000_000 // per minute (about 16,700 per second)
+	MaxUserRateBurst     = 1_000_000
+	MaxUserMaxConcurrent = 100_000
+)
+
+// loadUserLimits reads USER_RATE_LIMIT, USER_RATE_BURST and
+// USER_MAX_CONCURRENT (non-negative integers, 0 disables; invalid values stop
+// startup).
+func (c *Config) loadUserLimits() error {
+	multiTenant := c.Auth0Domain != "" || c.Auth0Audience != ""
+	if multiTenant {
+		c.UserRateLimit = DefaultUserRateLimit
+		c.UserRateBurst = DefaultUserRateBurst
+		c.UserMaxConcurrent = DefaultUserMaxConcurrent
+	}
+	for _, e := range []struct {
+		name string
+		dst  *int
+		max  int
+	}{
+		{"USER_RATE_LIMIT", &c.UserRateLimit, MaxUserRateLimit},
+		{"USER_RATE_BURST", &c.UserRateBurst, MaxUserRateBurst},
+		{"USER_MAX_CONCURRENT", &c.UserMaxConcurrent, MaxUserMaxConcurrent},
+	} {
+		v := strings.TrimSpace(os.Getenv(e.name))
+		if v == "" {
+			continue
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return fmt.Errorf("invalid %s %q: must be a non-negative integer (0 disables the limit)", e.name, v)
+		}
+		if n > e.max {
+			return fmt.Errorf("invalid %s %q: at most %d (0 disables the limit)", e.name, v, e.max)
+		}
+		*e.dst = n
+	}
+	if c.UserRateLimit > 0 && c.UserRateBurst == 0 {
+		// A rate needs a burst of at least one request; USER_RATE_BURST=0
+		// alone does not disable the rate limit.
+		if os.Getenv("USER_RATE_BURST") != "" {
+			return errors.New("invalid USER_RATE_BURST 0 while USER_RATE_LIMIT is set: use USER_RATE_LIMIT=0 to disable the rate limit")
+		}
+		c.UserRateBurst = DefaultUserRateBurst
+	}
+	return nil
 }
 
 // validateTenantDNSResolvers checks that, when private targets are not
@@ -196,6 +409,9 @@ func (c *Config) validateTenantDNSResolvers() error {
 	}
 	g := c.Guard()
 	for _, r := range c.TenantDNSResolvers {
+		if !g.AllowAddr(r.Addr()) && c.TenantDNSResolversSource == TenantDNSDefault {
+			return fmt.Errorf("the default TENANT_DNS_RESOLVERS (8.8.8.8,1.1.1.1) are refused by BLOCKED_TARGET_CIDRS: set TENANT_DNS_RESOLVERS to other public resolvers, or to \"system\" for the server's own resolver")
+		}
 		if !g.AllowAddr(r.Addr()) {
 			return fmt.Errorf("invalid TENANT_DNS_RESOLVERS: %s is not a public address, which is required when private targets are not allowed (ALLOW_PRIVATE_TARGETS)", r.Addr())
 		}

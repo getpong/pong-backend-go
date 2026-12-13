@@ -298,14 +298,25 @@ func (h *AlertHandler) CreateContact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Plan limit check.
+	// Plan limit check. Early answer here; the insert checks the count again
+	// atomically (CreateAlertContactWithinLimit) against concurrent requests.
+	var plan string
+	var limits config.PlanLimits
 	if h.cfg.EnforcePlanLimits {
-		plan, _ := h.store.GetUserPlan(r.Context(), userID)
-		limits := config.GetPlanLimits(plan)
+		p, err := h.store.GetUserPlan(r.Context(), userID)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to read plan")
+			return
+		}
+		plan, limits = p, config.GetPlanLimits(p)
 		if limits.MaxContacts >= 0 {
-			count, _ := h.store.CountAlertContacts(r.Context(), userID)
+			count, err := h.store.CountAlertContacts(r.Context(), userID)
+			if err != nil {
+				respondError(w, http.StatusInternalServerError, "failed to count alert contacts")
+				return
+			}
 			if count >= limits.MaxContacts {
-				respondError(w, http.StatusForbidden, fmt.Sprintf("alert contact limit reached (%d/%d on %s plan)", count, limits.MaxContacts, plan))
+				respondContactLimit(w, count, limits.MaxContacts, plan)
 				return
 			}
 		}
@@ -328,7 +339,19 @@ func (h *AlertHandler) CreateContact(w http.ResponseWriter, r *http.Request) {
 		verifyToken, storedToken = newVerifyToken(h.clock())
 	}
 
-	created, err := h.store.CreateAlertContact(r.Context(), contact, storedToken, maxUnverifiedEmailContacts)
+	var created *model.AlertContact
+	var err error
+	if h.cfg.EnforcePlanLimits {
+		created, err = h.store.CreateAlertContactWithinLimit(r.Context(), contact, storedToken, maxUnverifiedEmailContacts, limits.MaxContacts)
+	} else {
+		created, err = h.store.CreateAlertContact(r.Context(), contact, storedToken, maxUnverifiedEmailContacts)
+	}
+	if errors.Is(err, store.ErrPlanLimit) {
+		// Lost a race with a concurrent creation.
+		count, _ := h.store.CountAlertContacts(r.Context(), userID)
+		respondContactLimit(w, count, limits.MaxContacts, plan)
+		return
+	}
 	if errors.Is(err, store.ErrTooManyUnverified) {
 		// Lost a race with a concurrent request: the store enforces the cap.
 		respondTooManyUnverified(w)
@@ -365,6 +388,10 @@ func (h *AlertHandler) allowNewUnverified(w http.ResponseWriter, r *http.Request
 	}
 	_, ok := h.verifyLimit.acquireWith(w, r, rateExtra{user: strconv.FormatInt(userID, 10)})
 	return ok
+}
+
+func respondContactLimit(w http.ResponseWriter, count, max int, plan string) {
+	respondError(w, http.StatusForbidden, fmt.Sprintf("alert contact limit reached (%d/%d on %s plan)", count, max, plan))
 }
 
 func respondTooManyUnverified(w http.ResponseWriter) {

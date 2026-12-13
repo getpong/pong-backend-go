@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/getpong/pong-backend-go/internal/config"
 	"github.com/getpong/pong-backend-go/internal/model"
 	"github.com/getpong/pong-backend-go/internal/store"
 )
@@ -180,6 +181,13 @@ func TestPublicView_SecureFlag(t *testing.T) {
 		"tls":             func(r *http.Request) { r.TLS = &tls.ConnectionState{} },
 		"forwarded https": func(r *http.Request) { r.Header.Set("X-Forwarded-Proto", "https") },
 		"forwarded list":  func(r *http.Request) { r.Header.Set("X-Forwarded-Proto", "HTTPS, http") },
+		// A proxy that appends to a client-sent value: the client's "http"
+		// must not remove Secure.
+		"appended after client value": func(r *http.Request) { r.Header.Set("X-Forwarded-Proto", "http, https") },
+		"second header line": func(r *http.Request) {
+			r.Header.Add("X-Forwarded-Proto", "http")
+			r.Header.Add("X-Forwarded-Proto", "https")
+		},
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -188,6 +196,41 @@ func TestPublicView_SecureFlag(t *testing.T) {
 				t.Errorf("expected Secure cookie")
 			}
 		})
+	}
+	// BASE_URL https: Secure even when the proxy says nothing or "http".
+	for name, mutate := range map[string]func(*http.Request){
+		"no header":      nil,
+		"forwarded http": func(r *http.Request) { r.Header.Set("X-Forwarded-Proto", "http") },
+	} {
+		t.Run("https base url, "+name, func(t *testing.T) {
+			h, _ := newTestStatusPageHandler(t, "s3cret")
+			h.httpsBaseURL = true
+			if c := sessionCookieFrom(t, login(t, h, "s3cret", mutate)); !c.Secure {
+				t.Errorf("expected Secure cookie")
+			}
+		})
+	}
+	// Plain HTTP, http BASE_URL, no or non-https header: not Secure.
+	h, _ := newTestStatusPageHandler(t, "s3cret")
+	if c := sessionCookieFrom(t, login(t, h, "s3cret", func(r *http.Request) { r.Header.Set("X-Forwarded-Proto", "http") })); c.Secure {
+		t.Errorf("unexpected Secure cookie")
+	}
+	for u, want := range map[string]bool{"https://pong.example.com": true, " HTTPS://x": true, "http://localhost:8080": false, "": false, "::": false} {
+		if got := isHTTPSURL(u); got != want {
+			t.Errorf("isHTTPSURL(%q) = %v", u, got)
+		}
+	}
+}
+
+// The router derives the Secure default from BASE_URL.
+func TestRouterHTTPSBaseURL(t *testing.T) {
+	for base, want := range map[string]bool{"https://pong.example.com": true, "http://localhost:8080": false} {
+		h, fs, _ := newTestRouter(t, &config.Config{BaseURL: base})
+		newProtectedPage(t, fs, "right")
+		rec := postPassword(h, "192.0.2.80:1", "right")
+		if c := sessionCookieFrom(t, rec); c.Secure != want {
+			t.Fatalf("BASE_URL %s: Secure = %v", base, c.Secure)
+		}
 	}
 }
 

@@ -106,7 +106,7 @@ func (s *HTTPSender) postJSON(ctx context.Context, url string, body []byte, head
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return 0, fmt.Errorf("create request: %w", err)
+		return 0, fmt.Errorf("create request: %w", redactURLError(err))
 	}
 	for k, v := range header {
 		req.Header[k] = v
@@ -114,6 +114,7 @@ func (s *HTTPSender) postJSON(ctx context.Context, url string, body []byte, head
 
 	resp, err := s.client.Do(req)
 	if err != nil {
+		err = redactURLError(err)
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return 0, fmt.Errorf("timed out after %s: %w", httpSendTimeout, err)
 		}

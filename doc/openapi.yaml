@@ -22,6 +22,25 @@ info:
 
     Public endpoints such as heartbeat pings and status pages do not require
     authentication.
+
+    ## Per-user limits
+
+    On servers that enable them (default with Auth0; configured with
+    `USER_RATE_LIMIT`, `USER_RATE_BURST`, `USER_MAX_CONCURRENT`), every
+    authenticated endpoint may answer `429 Too Many Requests` with a
+    `Retry-After` header (seconds) and the body
+    `{"error": "rate limit exceeded"}` when one account (all its API keys and
+    sessions together) sends more than the configured rate (default: bursts of
+    1000 requests, then 1200 per minute) or has more requests in progress at
+    once than allowed (default 10, and 3 for `GET /api/v1/uptime/daily`).
+    Wait `Retry-After` seconds and retry.
+
+    ## CORS
+
+    When the server sets `CORS_ALLOWED_ORIGINS`, browsers may call the
+    authenticated endpoints only from the listed origins (responses carry
+    `Vary: Origin`); heartbeat pings, the waitlist and `/healthz` stay open
+    to every origin. Credentials (cookies) are never allowed cross-origin.
   version: 1.0.0
 
 servers:
@@ -227,7 +246,7 @@ components:
         dns_resolver:
           type: string
           nullable: true
-          description: Optional custom DNS resolver (e.g. "1.1.1.1" or "8.8.8.8:53"). Defaults to the system resolver.
+          description: Optional custom DNS resolver (e.g. "1.1.1.1" or "8.8.8.8:53"). Defaults to the server's tenant resolvers (TENANT_DNS_RESOLVERS: 8.8.8.8 and 1.1.1.1 by default when private targets are refused, otherwise the system resolver).
           example: "1.1.1.1"
 
     MonitorCreate:
@@ -336,7 +355,7 @@ components:
           example: "93.184.216.34"
         dns_resolver:
           type: string
-          description: Optional custom DNS resolver (e.g. "1.1.1.1"). Defaults to the system resolver.
+          description: Optional custom DNS resolver (e.g. "1.1.1.1"). Defaults to the server's tenant resolvers (TENANT_DNS_RESOLVERS: 8.8.8.8 and 1.1.1.1 by default when private targets are refused, otherwise the system resolver).
           example: "1.1.1.1"
         alert_contact_ids:
           type: array
@@ -931,6 +950,12 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: 'Plan limit (only with `ENFORCE_PLAN_LIMITS=true`): "monitor limit reached (25/25 on free plan)" (checked atomically with the insert; paused monitors count) or "minimum interval is 300s on free plan".'
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   /api/v1/monitors/{id}:
     get:
@@ -976,6 +1001,12 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: 'Plan limit (only with `ENFORCE_PLAN_LIMITS=true`): a changed `interval_secs` below the plan''s minimum. An unchanged interval is not checked.'
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "404":
           $ref: "#/components/responses/NotFound"
 
@@ -1024,7 +1055,13 @@ paths:
       operationId: resumeMonitor
       tags: [Monitors]
       summary: Resume a monitor
-      description: Resumes a paused monitor so it starts performing checks again.
+      description: |
+        Resumes a paused monitor so it starts performing checks again.
+        With plan limits enforced (`ENFORCE_PLAN_LIMITS=true`), a paused monitor
+        is resumed only if fewer than the plan's maximum number of monitors are
+        enabled (reachable only after a plan downgrade) and its interval meets
+        the plan's minimum; otherwise `403`. Resuming an enabled monitor always
+        succeeds.
       parameters:
         - $ref: "#/components/parameters/MonitorId"
       responses:
@@ -1041,6 +1078,12 @@ paths:
                     example: true
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: 'Plan limit (only with `ENFORCE_PLAN_LIMITS=true`), e.g. "active monitor limit reached (at most 25 on free plan): pause or delete another monitor first" or "minimum interval is 300s on free plan: raise interval_secs before resuming".'
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "404":
           $ref: "#/components/responses/NotFound"
 
@@ -1398,6 +1441,12 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: '"alert contact limit reached (3/3 on free plan)" (only with `ENFORCE_PLAN_LIMITS=true`, checked atomically with the insert), or too many unverified email contacts.'
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   /api/v1/alert-contacts/{id}:
     put:
@@ -1931,7 +1980,13 @@ paths:
       operationId: setUserPlan
       tags: [Admin]
       summary: Change user plan
-      description: Updates a user's subscription plan. Requires admin role.
+      description: |
+        Updates a user's subscription plan. Requires admin role.
+        With `ENFORCE_PLAN_LIMITS=true`, the same transaction raises to the new
+        plan's minimum the interval of the user's monitors below it, and the
+        answer also reports the user's counts against the new limits. Nothing
+        is deleted or paused: a user left above a count cannot create more (nor
+        resume paused monitors past the monitor count) until under it.
       parameters:
         - name: id
           in: path
@@ -1959,6 +2014,24 @@ paths:
                 properties:
                   plan:
                     type: string
+                  intervals_raised:
+                    type: integer
+                    description: Only with plan limits enforced. Monitors whose interval was raised to the plan's minimum.
+                  monitors:
+                    type: integer
+                    description: Only with plan limits enforced.
+                  max_monitors:
+                    type: integer
+                    description: Only with plan limits enforced; -1 means unlimited.
+                  alert_contacts:
+                    type: integer
+                    description: Only with plan limits enforced.
+                  max_alert_contacts:
+                    type: integer
+                    description: Only with plan limits enforced; -1 means unlimited.
+                  over_limit:
+                    type: boolean
+                    description: Only with plan limits enforced. The user holds more monitors or alert contacts than the plan allows.
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":

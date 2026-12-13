@@ -99,6 +99,10 @@ type MonitorDailyUptime struct {
 // monitor does not exist or belongs to another user.
 var ErrMonitorNotFound = errors.New("monitor not found")
 
+// ErrPlanLimit is returned by the *WithinLimit methods when the write would
+// take the user past a plan limit (checked in the same statement).
+var ErrPlanLimit = errors.New("plan limit reached")
+
 // ErrTooManyDailyEntries is returned by GetDailyUptimeForUser when the
 // answer would hold more day entries (monitors x days) than allowed.
 var ErrTooManyDailyEntries = errors.New("too many daily uptime entries")
@@ -116,6 +120,10 @@ type APIStore interface {
 	// Admin
 	ListUsers(ctx context.Context) ([]model.User, error)
 	SetUserPlan(ctx context.Context, userID int64, plan string) error
+	// SetUserPlanMinInterval is SetUserPlan that, in the same transaction,
+	// raises to minInterval the interval of the user's monitors below it,
+	// and returns how many were raised.
+	SetUserPlanMinInterval(ctx context.Context, userID int64, plan string, minInterval int) (int64, error)
 	UserStats(ctx context.Context) (map[string]int64, error)
 	ListWaitlist(ctx context.Context) ([]map[string]string, error)
 
@@ -129,6 +137,15 @@ type APIStore interface {
 	ResetLastChecked(ctx context.Context, id, userID int64) error
 	ResetMonitorHistory(ctx context.Context, id, userID int64) error
 	CountMonitors(ctx context.Context, userID int64) (int, error)
+	// CreateMonitorWithinLimit is CreateMonitor refused with ErrPlanLimit
+	// when the user already has maxMonitors monitors (paused ones included;
+	// maxMonitors < 0: no limit), checked by the insert itself.
+	CreateMonitorWithinLimit(ctx context.Context, m *model.Monitor, maxMonitors int) (*model.Monitor, error)
+	// ResumeMonitorWithinLimit enables a monitor, refused with ErrPlanLimit
+	// when it is paused and the user already has maxEnabled enabled monitors
+	// (maxEnabled < 0: no limit), checked by the update itself.
+	// sql.ErrNoRows when the monitor is not the user's.
+	ResumeMonitorWithinLimit(ctx context.Context, id, userID int64, maxEnabled int) error
 
 	// Check results & uptime
 	ListCheckResults(ctx context.Context, monitorID, userID int64, limit, offset int) ([]model.CheckResult, int, error)
@@ -178,6 +195,10 @@ type APIStore interface {
 	// statement.
 	ResendVerification(ctx context.Context, id, userID int64, token string) (string, error)
 	CountAlertContacts(ctx context.Context, userID int64) (int, error)
+	// CreateAlertContactWithinLimit is CreateAlertContact also refused, with
+	// ErrPlanLimit, when the user already has maxContacts contacts
+	// (maxContacts < 0: no limit), checked by the insert itself.
+	CreateAlertContactWithinLimit(ctx context.Context, ac *model.AlertContact, verifyToken string, maxUnverified, maxContacts int) (*model.AlertContact, error)
 	VerifyAlertContactOwnership(ctx context.Context, userID int64, contactIDs []int64) (bool, error)
 
 	// Status pages

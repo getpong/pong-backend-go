@@ -795,12 +795,17 @@ func (s *SQLiteStore) Migrate(migrationsDir string) error {
 // on first encounter. This implements the UserProvisioner interface.
 func (s *SQLiteStore) EnsureUser(ctx context.Context, auth0Sub string, email string) (int64, error) {
 	var id int64
+	var stored string
 	err := s.db.QueryRowContext(ctx,
-		"SELECT id FROM users WHERE oauth_sub = ?", auth0Sub,
-	).Scan(&id)
+		"SELECT id, email FROM users WHERE oauth_sub = ?", auth0Sub,
+	).Scan(&id, &stored)
 	if err == nil {
-		// Update email if provided and changed.
-		if email != "" {
+		// Update email if provided and changed. Only when the read shows a
+		// difference: an UPDATE takes SQLite's write lock even when it
+		// changes no row, and this runs on every authenticated request. The
+		// UPDATE keeps its own condition, so a change made in between is
+		// handled as before (last writer wins).
+		if email != "" && email != stored {
 			s.db.ExecContext(ctx,
 				"UPDATE users SET email = ?, updated_at = ? WHERE id = ? AND email != ?",
 				email, time.Now().UTC().Format(timeFormat), id, email,
@@ -905,6 +910,36 @@ func (s *SQLiteStore) SetUserPlan(ctx context.Context, userID int64, plan string
 	return nil
 }
 
+// SetUserPlanMinInterval updates a user's plan and, in the same transaction,
+// raises to minInterval the interval of every monitor of the user below it
+// (paused ones too), so a downgrade does not leave monitors running faster
+// than the new plan allows. Timeouts stay valid (the interval only grows).
+// Returns the number of monitors raised; sql.ErrNoRows for an unknown user.
+func (s *SQLiteStore) SetUserPlanMinInterval(ctx context.Context, userID int64, plan string, minInterval int) (int64, error) {
+	now := time.Now().UTC().Format(timeFormat)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, "UPDATE users SET plan = ?, updated_at = ? WHERE id = ?", plan, now, userID)
+	if err != nil {
+		return 0, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return 0, sql.ErrNoRows
+	}
+	res, err = tx.ExecContext(ctx,
+		"UPDATE monitors SET interval_secs = ?, updated_at = ? WHERE user_id = ? AND interval_secs < ?",
+		minInterval, now, userID, minInterval,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("raise monitor intervals: %w", err)
+	}
+	raised, _ := res.RowsAffected()
+	return raised, tx.Commit()
+}
+
 // ListWaitlist returns all waitlist entries.
 func (s *SQLiteStore) ListWaitlist(ctx context.Context) ([]map[string]string, error) {
 	rows, err := s.db.QueryContext(ctx,
@@ -951,6 +986,19 @@ func (s *SQLiteStore) UserStats(ctx context.Context) (map[string]int64, error) {
 // ---------------------------------------------------------------------------
 
 func (s *SQLiteStore) CreateMonitor(ctx context.Context, m *model.Monitor) (*model.Monitor, error) {
+	return s.createMonitor(ctx, m, -1)
+}
+
+// CreateMonitorWithinLimit is CreateMonitor refused with ErrPlanLimit when
+// the user already has maxMonitors monitors (maxMonitors < 0: no limit). The
+// count is checked by the insert itself: a writing statement takes SQLite's
+// write lock before it reads, so concurrent creations are serialised and
+// cannot exceed the limit.
+func (s *SQLiteStore) CreateMonitorWithinLimit(ctx context.Context, m *model.Monitor, maxMonitors int) (*model.Monitor, error) {
+	return s.createMonitor(ctx, m, maxMonitors)
+}
+
+func (s *SQLiteStore) createMonitor(ctx context.Context, m *model.Monitor, maxMonitors int) (*model.Monitor, error) {
 	now := time.Now().UTC().Format(timeFormat)
 
 	encryptedAuth := ""
@@ -969,7 +1017,8 @@ func (s *SQLiteStore) CreateMonitor(ctx context.Context, m *model.Monitor) (*mod
 			protocol, http_auth_type, http_auth,
 			dns_record_type, dns_expected_value, dns_resolver,
 			enabled, status, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unknown', ?, ?)`,
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unknown', ?, ?
+		WHERE ? < 0 OR (SELECT COUNT(*) FROM monitors WHERE user_id = ?) < ?`,
 		m.UserID, m.Name, m.Type, m.Target, m.IntervalSecs, m.TimeoutSecs,
 		m.Keyword, m.KeywordType, m.KeywordMatch, m.ExpectedStatus, m.LatencyWarnMs,
 		m.ConfirmationCount, m.HeartbeatToken, m.HeartbeatSecret, m.SSLWarnDays,
@@ -977,9 +1026,15 @@ func (s *SQLiteStore) CreateMonitor(ctx context.Context, m *model.Monitor) (*mod
 		m.DnsRecordType, m.DnsExpectedValue, m.DnsResolver,
 		boolToInt(m.Enabled),
 		now, now,
+		maxMonitors, m.UserID, maxMonitors,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("insert monitor: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return nil, err
+	} else if n == 0 {
+		return nil, ErrPlanLimit
 	}
 
 	id, err := res.LastInsertId()
@@ -1089,20 +1144,23 @@ func (s *SQLiteStore) UpdateMonitor(ctx context.Context, m *model.Monitor) error
 		encryptedAuth = ""
 	}
 
+	// enabled is not written: it changes only through SetMonitorEnabled and
+	// ResumeMonitorWithinLimit. Writing back the value the caller read would
+	// undo a pause or resume made in between (and, with plan limits, let an
+	// edit racing a pause keep more monitors enabled than the plan allows).
 	_, err := s.db.ExecContext(ctx,
 		`UPDATE monitors SET name=?, type=?, target=?, interval_secs=?, timeout_secs=?,
 			keyword=?, keyword_type=?, keyword_match=?, expected_status=?, latency_warn_ms=?,
 			confirmation_count=?, heartbeat_secret=?, ssl_warn_days=?,
 			protocol=?, http_auth_type=?, http_auth=?,
 			dns_record_type=?, dns_expected_value=?, dns_resolver=?,
-			enabled=?, last_checked_at=?, updated_at=?
+			last_checked_at=?, updated_at=?
 		WHERE id=? AND user_id=?`,
 		m.Name, m.Type, m.Target, m.IntervalSecs, m.TimeoutSecs,
 		m.Keyword, m.KeywordType, m.KeywordMatch, m.ExpectedStatus, m.LatencyWarnMs,
 		m.ConfirmationCount, m.HeartbeatSecret, m.SSLWarnDays,
 		m.Protocol, m.HttpAuthType, encryptedAuth,
 		m.DnsRecordType, m.DnsExpectedValue, m.DnsResolver,
-		boolToInt(m.Enabled),
 		nil, now, m.ID, m.UserID,
 	)
 	if err != nil {
@@ -1200,6 +1258,32 @@ func (s *SQLiteStore) SetMonitorEnabled(ctx context.Context, id, userID int64, e
 		return sql.ErrNoRows
 	}
 	return nil
+}
+
+// ResumeMonitorWithinLimit enables a monitor. A paused monitor is refused
+// with ErrPlanLimit when the user already has maxEnabled enabled monitors
+// (maxEnabled < 0: no limit); the count is checked by the update itself, so
+// concurrent resumes cannot exceed it. An already enabled monitor is always
+// accepted. sql.ErrNoRows when the monitor is not the user's.
+func (s *SQLiteStore) ResumeMonitorWithinLimit(ctx context.Context, id, userID int64, maxEnabled int) error {
+	now := time.Now().UTC().Format(timeFormat)
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE monitors SET enabled = 1, updated_at = ?
+		WHERE id = ? AND user_id = ?
+			AND (enabled = 1 OR ? < 0 OR (SELECT COUNT(*) FROM monitors WHERE user_id = ? AND enabled = 1) < ?)`,
+		now, id, userID, maxEnabled, userID, maxEnabled,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+	var one int
+	if err := s.db.QueryRowContext(ctx, "SELECT 1 FROM monitors WHERE id = ? AND user_id = ?", id, userID).Scan(&one); err != nil {
+		return sql.ErrNoRows
+	}
+	return ErrPlanLimit
 }
 
 // GetDueMonitors returns the enabled monitors whose next check is due, the
@@ -1956,6 +2040,17 @@ func (s *SQLiteStore) uptimeCounts(ctx context.Context, monitorID int64, hours i
 // ---------------------------------------------------------------------------
 
 func (s *SQLiteStore) CreateAlertContact(ctx context.Context, ac *model.AlertContact, verifyToken string, maxUnverified int) (*model.AlertContact, error) {
+	return s.createAlertContact(ctx, ac, verifyToken, maxUnverified, -1)
+}
+
+// CreateAlertContactWithinLimit is CreateAlertContact also refused, with
+// ErrPlanLimit, when the user already has maxContacts contacts (maxContacts
+// < 0: no limit), checked by the insert itself like the unverified cap.
+func (s *SQLiteStore) CreateAlertContactWithinLimit(ctx context.Context, ac *model.AlertContact, verifyToken string, maxUnverified, maxContacts int) (*model.AlertContact, error) {
+	return s.createAlertContact(ctx, ac, verifyToken, maxUnverified, maxContacts)
+}
+
+func (s *SQLiteStore) createAlertContact(ctx context.Context, ac *model.AlertContact, verifyToken string, maxUnverified, maxContacts int) (*model.AlertContact, error) {
 	now := time.Now().UTC().Format(timeFormat)
 	verified := 1
 	verifyAddress := ""
@@ -1969,13 +2064,22 @@ func (s *SQLiteStore) CreateAlertContact(ctx context.Context, ac *model.AlertCon
 	}
 	// The cap is checked by the insert itself: a writing statement takes
 	// SQLite's write lock before it reads, so concurrent creations are
-	// serialised and cannot exceed it.
-	res, err := s.db.ExecContext(ctx,
+	// serialised and cannot exceed it. The insert runs in a transaction so
+	// that, when it inserts nothing, the count telling which cap refused it
+	// is read under the same write lock (no concurrent delete in between).
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx,
 		`INSERT INTO alert_contacts (user_id, type, value, name, verified, verify_token, verify_address, created_at)
 		SELECT ?, ?, ?, ?, ?, ?, ?, ?
-		WHERE ? <= 0 OR (SELECT COUNT(*) FROM alert_contacts WHERE user_id = ? AND type = 'email' AND verified = 0) < ?`,
+		WHERE (? <= 0 OR (SELECT COUNT(*) FROM alert_contacts WHERE user_id = ? AND type = 'email' AND verified = 0) < ?)
+			AND (? < 0 OR (SELECT COUNT(*) FROM alert_contacts WHERE user_id = ?) < ?)`,
 		ac.UserID, ac.Type, ac.Value, ac.Name, verified, verifyToken, verifyAddress, now,
 		capLimit, ac.UserID, capLimit,
+		maxContacts, ac.UserID, maxContacts,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("insert alert contact: %w", err)
@@ -1983,12 +2087,24 @@ func (s *SQLiteStore) CreateAlertContact(ctx context.Context, ac *model.AlertCon
 	if n, err := res.RowsAffected(); err != nil {
 		return nil, err
 	} else if n == 0 {
+		if maxContacts >= 0 {
+			var count int
+			if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM alert_contacts WHERE user_id = ?", ac.UserID).Scan(&count); err != nil {
+				return nil, err
+			}
+			if count >= maxContacts {
+				return nil, ErrPlanLimit
+			}
+		}
 		return nil, ErrTooManyUnverified
 	}
 
 	id, err := res.LastInsertId()
 	if err != nil {
 		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("insert alert contact: %w", err)
 	}
 
 	ac.ID = id

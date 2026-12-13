@@ -227,7 +227,7 @@ Monitors and webhook/Slack alert contacts make the server connect to addresses c
 
 - `ALLOW_PRIVATE_TARGETS` unset: private targets are **allowed** in pure API-key-only mode (neither `AUTH0_DOMAIN` nor `AUTH0_AUDIENCE` set: you are the only tenant and may want to monitor your LAN), and **refused** (strict) as soon as either Auth0 variable is set, even if the other is missing and Auth0 login is therefore not enabled. Set `ALLOW_PRIVATE_TARGETS=true` or `false` to override. The startup log line `outbound destination policy` shows the result and why.
 - When strict, the server refuses loopback, RFC 1918, link-local (including the cloud metadata address 169.254.169.254), CGNAT, IPv6 unique-local, multicast, documentation and other reserved ranges, plus any prefix in `BLOCKED_TARGET_CIDRS` (use it for internal services that live on public-range addresses). The check happens on every connection after DNS resolution, so redirects, hosts with several addresses and DNS rebinding are covered. Environment HTTP proxies are not used for checks.
-- `TENANT_DNS_RESOLVERS` sends every name lookup made for users (checks, alert deliveries, DNS monitors without their own resolver) to the given resolvers instead of the server's own. If the server's resolver is internal (split-horizon), users could otherwise reach or read the records of names only it resolves. For a multi-tenant deployment set it to public resolvers, for example `TENANT_DNS_RESOLVERS=1.1.1.1,8.8.8.8`; the server warns at startup when it is strict and the variable is not set. With private targets allowed, the variable makes internal names (such as single-label hosts) stop resolving, and the server warns about that too. When strict, every resolver must be a public address, otherwise the server does not start.
+- `TENANT_DNS_RESOLVERS` sends every name lookup made for users (checks, alert deliveries, DNS monitors without their own resolver) to the given resolvers instead of the server's own. If the server's resolver is internal (split-horizon), users could otherwise reach or read the records of names only it resolves. When strict and the variable is unset, the server uses `8.8.8.8` and `1.1.1.1` (in that order); with private targets allowed (self-hosted default) unset still means the server's own resolver, so internal host names keep resolving. `TENANT_DNS_RESOLVERS=system` uses the server's own resolver in every mode (the behaviour of earlier versions when unset; the server then warns at startup when strict). With the default resolvers, the server checks once at startup that they answer and logs an error naming these options if they do not (for example when a firewall blocks outbound DNS). With private targets allowed, setting resolvers makes internal names (such as single-label hosts) stop resolving, and the server warns about that. When strict, every resolver must be a public address (and not in `BLOCKED_TARGET_CIDRS`), otherwise the server does not start. The startup log line `outbound destination policy` shows the resolvers in use and where they come from (`tenant_dns_resolvers_source`).
 - What users see: creating or editing a monitor, custom DNS resolver or webhook/Slack contact with a literal private address, `localhost` or an internal-only name (`.local`, `.internal`, single-label hosts; DNS monitors may query single-label public names such as `com`) is rejected with `400`. At check time a refused address gives the result message `destination not allowed`, and a name that does not exist or resolves only to refused addresses gives `host not found or not allowed` (one message for both, so users cannot probe which internal names exist). DNS monitors report `no public answer (...)` instead of echoing private records. The alert contact test button answers `502` with the same messages.
 - HTTP checks follow up to 10 redirects; Basic Auth and the custom auth header are only sent while the redirect stays on the target's exact host, scheme and port (or the http to https upgrade of it), and are dropped for the rest of the chain otherwise.
 
@@ -272,6 +272,49 @@ By default the client address is the address of the TCP connection, because any 
 The header must be one your proxy always overwrites, and the server must only be reachable through that proxy: otherwise clients can set the header themselves and pick their own bucket. If both are set, the header wins; a missing or malformed value falls back to the connection address. IPv6 clients are grouped by /64.
 
 The HTTP server also closes connections that do not send their request headers within 10 seconds or their whole request within 30 seconds, gives each response 60 seconds, and accepts at most 64 KiB of request headers.
+
+The server's request log shows the path without its query string, with the token of heartbeat, status page and email verification URLs replaced by `{token}` (for example `path=/api/v1/heartbeat/{token}`); failed webhook and Slack deliveries are logged with the destination's scheme and host only. Your reverse proxy keeps its own access log: if it records full URLs, those tokens appear there (configure it to drop or mask them if its logs are shared).
+
+The session cookie of password-protected status pages is marked `Secure` when the connection is TLS, when `BASE_URL` starts with `https://`, or when any `X-Forwarded-Proto` value says `https` (a TLS-terminating proxy). Forwarding headers can only add the attribute, never remove it, so a client forging them can only affect its own cookie. If you serve the API over HTTPS behind a proxy that does not send `X-Forwarded-Proto`, set `BASE_URL` to the `https://` address. With an `https://` `BASE_URL`, status page passwords do not work for visitors reaching the server over plain HTTP (browsers drop `Secure` cookies set over HTTP, except on `localhost`).
+
+### Per-user limits on the authenticated API
+
+Each account (all its API keys and browser sessions together) is limited on every authenticated endpoint (`/api/v1/` except the public ones above):
+
+- `USER_MAX_CONCURRENT` requests in progress at once (default 10), and at most 3 at once for `GET /api/v1/uptime/daily` (up to about 23 MB of memory each, held until a slow client has read the answer). The count covers the whole response, so slow readers cannot hold more than that.
+- A token bucket of `USER_RATE_BURST` requests (default 1000) refilled at `USER_RATE_LIMIT` requests per minute (default 1200, that is 20 per second).
+
+Over a limit the server answers `429` with `Retry-After` and `{"error": "rate limit exceeded"}`. The defaults apply when `AUTH0_DOMAIN` or `AUTH0_AUDIENCE` is set; in pure API-key-only (self-hosted) mode there is no per-user limit unless you set the variables. `0` disables a limit (`USER_RATE_LIMIT=0`, `USER_MAX_CONCURRENT=0`); values above 1,000,000 (`USER_RATE_LIMIT`, `USER_RATE_BURST`) or 100,000 (`USER_MAX_CONCURRENT`), and other invalid values, stop startup. The startup log line `API access policy` shows the values.
+
+Why these numbers: the web app polls every 30 seconds with 2 requests (dashboard) or every 15 seconds with a few (monitor detail), about 0.3 requests per second for 5 open tabs, far below 20 per second; 10 concurrent requests fit several tabs refreshing at the same moment. A script creating or updating 1000 monitors in a row at full speed fits in the burst, and a longer sequential script slows to 20 requests per second only after that (it sees `429` with `Retry-After: 1`). A single account can no longer hold hundreds of slow connections: at most 10 requests, of which 3 daily uptime batches (about 70 MB). Memory for the limiter is bounded (at most 20,000 accounts tracked, about 3 MB; counters exist only for requests in progress).
+
+### Browser access (CORS)
+
+`CORS_ALLOWED_ORIGINS` lists the web origins allowed to call the authenticated API from a browser, comma-separated, each as `scheme://host[:port]` (for example `CORS_ALLOWED_ORIGINS=https://app.example.com,http://localhost:4200`; a trailing `/` and default ports are ignored, paths, wildcards and `null` are refused and stop startup). With it set:
+
+- authenticated endpoints send `Access-Control-Allow-Origin` only to listed origins, always with `Vary: Origin`; preflight requests from other origins get no `Access-Control-Allow-*` headers, so the browser refuses the call. Credentials (cookies) are never allowed: the web app sends bearer tokens;
+- `GET /healthz`, heartbeat pings and `POST /api/v1/waitlist` stay open to every origin (`*`): they need no credentials;
+- status pages and email verification pages send no CORS headers (they are opened as pages, not fetched).
+
+Unset (or `*`), every origin is allowed everywhere, as in earlier versions; the server warns at startup when Auth0 is configured and the variable is unset. CORS only restricts browsers: API keys keep working from scripts and servers.
+
+Upgrading:
+
+- No action needed. To restrict browser access, set `CORS_ALLOWED_ORIGINS` to your web app's origin (`*` silences the warning and keeps every origin).
+- On servers with `AUTH0_DOMAIN` or `AUTH0_AUDIENCE` set, the per-user limits above are now on: a client sending more than 1000 requests in a burst and then over 20 per second, or more than 10 at once, gets `429`. Set `USER_RATE_LIMIT=0` and `USER_MAX_CONCURRENT=0` to turn them off.
+- When strict, tenant lookups now go to `8.8.8.8` and `1.1.1.1` unless `TENANT_DNS_RESOLVERS` is set (see [Outbound destinations](#outbound-destinations-ssrf-protection)). If the server cannot reach them (outbound DNS blocked), every tenant check reports `host not found or not allowed` and the startup log has an error: allow outbound DNS to them, set other public resolvers, or set `TENANT_DNS_RESOLVERS=system` for the previous behaviour. If `BLOCKED_TARGET_CIDRS` covers one of them, the server does not start until you choose resolvers. Self-hosted servers with private targets allowed are not affected.
+- The status page session cookie is now also `Secure` when `BASE_URL` is `https://`, and an `X-Forwarded-Proto` list containing `https` anywhere marks it `Secure` (earlier versions read only the first value).
+
+### Plan limits
+
+With `ENFORCE_PLAN_LIMITS=true` each user's plan (`free`, `pro`, `business`, `selfhosted`, see `internal/config/plans.go`) limits the number of monitors (paused ones included), the minimum check interval (heartbeat monitors included) and the number of alert contacts. Over a limit the API answers `403` with a message such as `monitor limit reached (25/25 on free plan)`.
+
+- The counts are checked in the same statement as the insert, so parallel requests cannot go past them.
+- Editing a monitor checks the minimum interval only when `interval_secs` changes; other edits of a monitor whose interval is below the minimum (for example one created before enforcement was turned on) still work.
+- Resuming a paused monitor is refused while the user already has as many enabled monitors as the plan allows (possible only after a downgrade) or while its interval is below the plan's minimum.
+- An admin plan change (`PUT /api/v1/admin/users/{id}/plan`) raises, in the same transaction, the interval of the user's monitors below the new plan's minimum to that minimum, and answers with the user's counts against the new limits (`monitors`, `max_monitors`, `alert_contacts`, `max_alert_contacts`, `over_limit`, `intervals_raised`; `-1` means unlimited). Nothing is deleted or paused: a user above a count keeps what they have but cannot add monitors or contacts, nor resume paused monitors past the monitor count, until under it.
+- Turning `ENFORCE_PLAN_LIMITS` on does not change existing monitors: intervals below a plan's minimum stay until edited or until the next plan change. To apply the minimum of the free plan at once, stop the server and run `UPDATE monitors SET interval_secs = 300 WHERE interval_secs < 300 AND user_id IN (SELECT id FROM users WHERE plan = 'free');` (likewise 60 for `pro`, 30 for `business`).
+- Without `ENFORCE_PLAN_LIMITS` (the default) none of this applies.
 
 ### Database: retention and durability
 
@@ -357,9 +400,13 @@ Upgrading:
 | `ENCRYPTION_KEY` | — | 64-char hex key for encrypting monitor credentials (required for HTTP auth) |
 | `ALLOW_PRIVATE_TARGETS` | `true` without Auth0, `false` if `AUTH0_DOMAIN` or `AUTH0_AUDIENCE` is set | Let monitors and webhook/Slack contacts reach private and other non-public addresses, see [Outbound destinations](#outbound-destinations-ssrf-protection) |
 | `BLOCKED_TARGET_CIDRS` | — | Comma-separated CIDRs or IPs refused in addition to the built-in list (only when private targets are refused); invalid values stop startup |
-| `TENANT_DNS_RESOLVERS` | — (system resolver) | Comma-separated resolver IPs (`ip` or `ip:port`, port 53 by default) for every lookup made for users; recommended `1.1.1.1,8.8.8.8` for multi-tenant servers; must be public when private targets are refused; invalid values stop startup |
+| `TENANT_DNS_RESOLVERS` | `8.8.8.8,1.1.1.1` when private targets are refused, otherwise the system resolver | Comma-separated resolver IPs (`ip` or `ip:port`, port 53 by default) for every lookup made for users, or `system` for the server's own resolver; must be public when private targets are refused; invalid values stop startup |
 | `TRUSTED_PROXY_HEADER` | — | Single-value header set by your reverse proxy with the client address (e.g. `CF-Connecting-IP`, `X-Real-IP`), used for rate limits, see [Behind a reverse proxy](#behind-a-reverse-proxy-client-address-and-rate-limits) |
 | `TRUSTED_PROXY_HOPS` | `0` | Number of trusted proxies appending to `X-Forwarded-For`; `0` ignores the header. `TRUSTED_PROXY_HEADER` wins if both are set |
+| `CORS_ALLOWED_ORIGINS` | — (any origin) | Comma-separated origins (`https://app.example.com`) allowed to call the authenticated API from a browser, or `*`; invalid values stop startup, see [Browser access](#browser-access-cors) |
+| `USER_RATE_LIMIT` | `1200` if `AUTH0_DOMAIN` or `AUTH0_AUDIENCE` is set, else `0` | Authenticated requests per minute per account (sustained); `0` disables, see [Per-user limits](#per-user-limits-on-the-authenticated-api) |
+| `USER_RATE_BURST` | `1000` | Requests an account may send at once before `USER_RATE_LIMIT` applies |
+| `USER_MAX_CONCURRENT` | `10` if `AUTH0_DOMAIN` or `AUTH0_AUDIENCE` is set, else `0` | Authenticated requests in progress at once per account (3 for `GET /api/v1/uptime/daily`); `0` disables |
 
 Either `ADMIN_API_KEY` or `AUTH0_DOMAIN` must be set.
 

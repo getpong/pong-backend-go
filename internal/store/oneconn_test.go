@@ -150,6 +150,44 @@ func TestEveryStoreMethodWorksWithOneConnection(t *testing.T) {
 		{"CountAlertContacts", func(ctx context.Context) error { _, err := s.CountAlertContacts(ctx, uid); return err }},
 		{"GetUserPlan", func(ctx context.Context) error { _, err := s.GetUserPlan(ctx, uid); return err }},
 		{"SetUserPlan", func(ctx context.Context) error { return s.SetUserPlan(ctx, uid2, "pro") }},
+		// Plan limits, on uid2 so uid's data stays as the steps below expect.
+		{"CreateMonitorWithinLimit", func(ctx context.Context) error {
+			m := &model.Monitor{UserID: uid2, Name: "lim", Type: "http", Target: "https://example.com/",
+				IntervalSecs: 10, TimeoutSecs: 5, ConfirmationCount: 1, Enabled: true}
+			if _, err := s.CreateMonitorWithinLimit(ctx, m, 1); err != nil {
+				return err
+			}
+			_, err := s.CreateMonitorWithinLimit(ctx, m, 1)
+			return expect(errors.Is(err, ErrPlanLimit), "second create: %v", err)
+		}},
+		{"ResumeMonitorWithinLimit", func(ctx context.Context) error {
+			ms, err := s.ListMonitors(ctx, uid2)
+			if err != nil || len(ms) != 1 {
+				return fmt.Errorf("list: %v %d", err, len(ms))
+			}
+			if err := s.SetMonitorEnabled(ctx, ms[0].ID, uid2, false); err != nil {
+				return err
+			}
+			if err := s.ResumeMonitorWithinLimit(ctx, ms[0].ID, uid2, 0); !errors.Is(err, ErrPlanLimit) {
+				return fmt.Errorf("resume over limit: %v", err)
+			}
+			if err := s.ResumeMonitorWithinLimit(ctx, ms[0].ID, uid, 1); err == nil {
+				return fmt.Errorf("resumed another user's monitor")
+			}
+			return s.ResumeMonitorWithinLimit(ctx, ms[0].ID, uid2, 1)
+		}},
+		{"CreateAlertContactWithinLimit", func(ctx context.Context) error {
+			ac := &model.AlertContact{UserID: uid2, Type: "webhook", Value: "https://example.com/lim", Name: "w"}
+			if _, err := s.CreateAlertContactWithinLimit(ctx, ac, "", 10, 1); err != nil {
+				return err
+			}
+			_, err := s.CreateAlertContactWithinLimit(ctx, &model.AlertContact{UserID: uid2, Type: "email", Value: "lim@example.com"}, "tok-lim", 10, 1)
+			return expect(errors.Is(err, ErrPlanLimit), "second contact: %v", err)
+		}},
+		{"SetUserPlanMinInterval", func(ctx context.Context) error {
+			n, err := s.SetUserPlanMinInterval(ctx, uid2, "free", 300)
+			return expect(err == nil && n == 1, "raised %d: %v", n, err)
+		}},
 		{"GetUserByID", func(ctx context.Context) error { _, err := s.GetUserByID(ctx, uid); return err }},
 		{"IsAdmin", func(ctx context.Context) error { _, err := s.IsAdmin(ctx, uid); return err }},
 		{"ListUsers", func(ctx context.Context) error {

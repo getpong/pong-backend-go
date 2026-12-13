@@ -35,10 +35,12 @@ func newRouter(s store.APIStore, cfg *config.Config, now func() time.Time) (http
 	statusPages := NewStatusPageHandler(s)
 	// The login limits run inside PublicView, after the page lookup.
 	statusPages.login = limits.statusLogin
+	statusPages.httpsBaseURL = isHTTPSURL(cfg.BaseURL)
 	// A history reset must not leave old figures on public pages.
 	monitors.onHistoryReset = statusPages.figures.forget
 	apiKeys := NewAPIKeyHandler(s)
 	admin := NewAdminHandler(s)
+	admin.enforcePlanLimits = cfg.EnforcePlanLimits
 
 	var authMW func(http.Handler) http.Handler
 	if cfg.Auth0Enabled() {
@@ -46,6 +48,12 @@ func newRouter(s store.APIStore, cfg *config.Config, now func() time.Time) (http
 	} else {
 		authMW = APIKeyOnlyMiddleware(s)
 	}
+	// Per-user rate and concurrency limits, after authentication, on every
+	// authenticated route.
+	userLim := newUserLimits(cfg.UserRateLimit, cfg.UserRateBurst, cfg.UserMaxConcurrent, now)
+	limits.user = userLim
+	authOnly := authMW
+	authMW = func(next http.Handler) http.Handler { return authOnly(userLim.wrap(next)) }
 	adminMW := AdminMiddleware(s)
 
 	// Health check
@@ -79,7 +87,7 @@ func newRouter(s store.APIStore, cfg *config.Config, now func() time.Time) (http
 	mux.Handle("POST /api/v1/monitors/{id}/reset", authMW(http.HandlerFunc(monitors.ResetHistory)))
 	// Daily uptime of several monitors at once (dashboard). Outside
 	// /api/v1/monitors/ so it can never be read as a monitor id.
-	mux.Handle("GET /api/v1/uptime/daily", authMW(http.HandlerFunc(monitors.DailyUptimeBatch)))
+	mux.Handle("GET /api/v1/uptime/daily", authMW(userLim.wrapHeavy(http.HandlerFunc(monitors.DailyUptimeBatch))))
 
 	// Alert contact routes (protected)
 	mux.Handle("GET /api/v1/alert-contacts", authMW(http.HandlerFunc(alerts.ListContacts)))
@@ -135,7 +143,7 @@ func newRouter(s store.APIStore, cfg *config.Config, now func() time.Time) (http
 	// Apply global middleware: logging -> CORS -> body limit -> routes
 	var handler http.Handler = mux
 	handler = BodyLimitMiddleware(maxRequestBodyBytes)(handler)
-	handler = CORSMiddleware(handler)
+	handler = NewCORSMiddleware(cfg.CORSAllowedOrigins)(handler)
 	handler = LoggingMiddleware(handler)
 
 	return handler, limits
@@ -165,6 +173,8 @@ type publicLimits struct {
 	contactTest  *rateLimiter // test button: per contact and per user
 	verifyResend *rateLimiter // resend verification: per contact and per user
 	verifyNew    *rateLimiter // new or changed email address: per user
+	// Per-user limits on every authenticated route (nil: disabled).
+	user *userLimits
 }
 
 func newPublicLimits(cfg *config.Config, now func() time.Time) *publicLimits {

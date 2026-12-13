@@ -33,6 +33,9 @@ type StatusPageHandler struct {
 	// figures caches each monitor's uptime figures for the public page (see
 	// statusFiguresCache). Nil means no caching.
 	figures *statusFiguresCache
+	// httpsBaseURL is true when BASE_URL is https: session cookies are then
+	// always Secure (see isSecureRequest).
+	httpsBaseURL bool
 }
 
 // maxPasswordFormBytes caps the status page password form body.
@@ -336,14 +339,37 @@ func verifySessionCookieValue(page *model.StatusPage, value string, now time.Tim
 	return hmac.Equal(got, sessionMAC(page.PasswordHash, page.ID, exp))
 }
 
-// isSecureRequest reports whether the client reached us over HTTPS, either
-// directly or through a TLS-terminating proxy.
-func isSecureRequest(r *http.Request) bool {
-	if r.TLS != nil {
+// isSecureRequest reports whether the session cookie must be marked Secure:
+// the connection is TLS, the public URL (BASE_URL, httpsBaseURL) is https, or
+// any X-Forwarded-Proto entry says https (a TLS-terminating proxy).
+//
+// It only decides the cookie's Secure attribute, and every input can only add
+// it, never remove it. X-Forwarded-Proto is not authenticated (anyone can
+// send it, and a proxy that appends instead of overwriting keeps the
+// client's value first), but the cookie goes only to the client that sent
+// the request, so a forged value can only mark the forger's own cookie Secure
+// (over plain HTTP the browser then drops it and the forger is not logged
+// in). An entry other than "https" never removes Secure: earlier versions
+// read only the first entry, so a client behind an appending proxy got a
+// cookie without it on an HTTPS connection by sending "http" itself.
+func isSecureRequest(r *http.Request, httpsBaseURL bool) bool {
+	if r.TLS != nil || httpsBaseURL {
 		return true
 	}
-	proto, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
-	return strings.EqualFold(strings.TrimSpace(proto), "https")
+	for _, v := range r.Header.Values("X-Forwarded-Proto") {
+		for _, proto := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(proto), "https") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isHTTPSURL reports whether u (BASE_URL) uses the https scheme.
+func isHTTPSURL(u string) bool {
+	p, err := url.Parse(strings.TrimSpace(u))
+	return err == nil && strings.EqualFold(p.Scheme, "https")
 }
 
 // statusPagePath is the public path of a status page, used to scope its cookie.
@@ -416,7 +442,7 @@ func (h *StatusPageHandler) PublicView(w http.ResponseWriter, r *http.Request) {
 				Value:    mintSessionCookieValue(page, expiry),
 				Path:     statusPagePath(page),
 				HttpOnly: true,
-				Secure:   isSecureRequest(r),
+				Secure:   isSecureRequest(r, h.httpsBaseURL),
 				SameSite: http.SameSiteLaxMode,
 				Expires:  expiry,
 				MaxAge:   int(statusPageSessionTTL / time.Second),
@@ -438,7 +464,7 @@ func (h *StatusPageHandler) PublicView(w http.ResponseWriter, r *http.Request) {
 	// Render the status page.
 	monitors, err := h.store.GetStatusPageMonitors(r.Context(), page.ID)
 	if err != nil {
-		slog.Error("failed to get status page monitors", "token", token, "error", err)
+		slog.Error("failed to get status page monitors", "status_page_id", page.ID, "error", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -459,7 +485,7 @@ func (h *StatusPageHandler) PublicView(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := h.tmpl.Execute(w, data); err != nil {
-		slog.Error("failed to render status page template", "token", token, "error", err)
+		slog.Error("failed to render status page template", "status_page_id", page.ID, "error", err)
 	}
 }
 
