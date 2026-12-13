@@ -1679,7 +1679,9 @@ const heartbeatPingMessage = "Heartbeat ping received"
 // and last_checked_at on the monitor, and an "up" check result. Either all
 // of it is written or nothing. It returns the monitor's id, or
 // ErrMonitorNotFound when no heartbeat monitor holds token; any other error
-// (busy database, I/O) means nothing was written and the ping may be retried.
+// (busy database, I/O) means the ping may not have been written and may be
+// retried: an error before COMMIT wrote nothing, a failed COMMIT has an
+// unknown outcome (a retry may then record the ping twice).
 func (s *SQLiteStore) RecordHeartbeatPing(ctx context.Context, token string) (int64, error) {
 	now := time.Now().UTC().Format(timeFormat)
 	tx, err := s.db.BeginTx(ctx, nil)

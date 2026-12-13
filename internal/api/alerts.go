@@ -332,8 +332,10 @@ func (h *AlertHandler) CreateContact(w http.ResponseWriter, r *http.Request) {
 	// Verification: the new address gets a verification email and receives
 	// nothing else until the link is clicked.
 	var verifyToken, storedToken string
+	var budget rateGrant
 	if req.Type == "email" && h.requireVerification() {
-		if !h.allowNewUnverified(w, r, userID, 0) {
+		var ok bool
+		if budget, ok = h.allowNewUnverified(w, r, userID, 0); !ok {
 			return
 		}
 		verifyToken, storedToken = newVerifyToken(h.clock())
@@ -345,6 +347,10 @@ func (h *AlertHandler) CreateContact(w http.ResponseWriter, r *http.Request) {
 		created, err = h.store.CreateAlertContactWithinLimit(r.Context(), contact, storedToken, maxUnverifiedEmailContacts, limits.MaxContacts)
 	} else {
 		created, err = h.store.CreateAlertContact(r.Context(), contact, storedToken, maxUnverifiedEmailContacts)
+	}
+	if err != nil {
+		// No contact, so no verification email: give the budget back.
+		budget.refund()
 	}
 	if errors.Is(err, store.ErrPlanLimit) {
 		// Lost a race with a concurrent creation.
@@ -361,7 +367,7 @@ func (h *AlertHandler) CreateContact(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to create alert contact")
 		return
 	}
-	sent := verifyToken != "" && h.sendVerificationEmail(r.Context(), created.Value, verifyToken) == nil
+	sent := verifyToken != "" && h.sendVerificationEmail(r.Context(), created.ID, created.Value, verifyToken) == nil
 
 	respondJSON(w, http.StatusCreated, contactResponse{AlertContact: created, VerificationEmailSent: sent})
 }
@@ -382,22 +388,22 @@ type contactResponse struct {
 // address, the cap on unverified email contacts (not counting the contact
 // excludeID) and the per-user verification email budget (only charged when
 // SMTP is configured, since otherwise no email is sent). It writes the error
-// response and returns false when either refuses.
-func (h *AlertHandler) allowNewUnverified(w http.ResponseWriter, r *http.Request, userID, excludeID int64) bool {
+// response and returns false when either refuses. The caller refunds the
+// returned grant if the contact is then not saved.
+func (h *AlertHandler) allowNewUnverified(w http.ResponseWriter, r *http.Request, userID, excludeID int64) (rateGrant, bool) {
 	n, err := h.unverifiedEmailCount(r.Context(), userID, excludeID)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to list alert contacts")
-		return false
+		return rateGrant{}, false
 	}
 	if n >= maxUnverifiedEmailContacts {
 		respondTooManyUnverified(w)
-		return false
+		return rateGrant{}, false
 	}
 	if !h.cfg.SMTPConfigured() {
-		return true
+		return rateGrant{}, true
 	}
-	_, ok := h.verifyLimit.acquireWith(w, r, rateExtra{user: strconv.FormatInt(userID, 10)})
-	return ok
+	return h.verifyLimit.acquireWith(w, r, rateExtra{user: strconv.FormatInt(userID, 10)})
 }
 
 func respondContactLimit(w http.ResponseWriter, count, max int, plan string) {
@@ -464,6 +470,7 @@ func (h *AlertHandler) UpdateContact(w http.ResponseWriter, r *http.Request) {
 	// Determine verification state.
 	verified := 1
 	verifyToken, storedToken := "", ""
+	var budget rateGrant
 	emailChanged := existing.Type == "email" && (existing.Value != oldValue || oldType != "email")
 	switch {
 	case existing.Type != "email":
@@ -477,7 +484,8 @@ func (h *AlertHandler) UpdateContact(w http.ResponseWriter, r *http.Request) {
 	case emailChanged:
 		// New address (or type changed to email): it must be verified
 		// again, whatever the state of the old one.
-		if !h.allowNewUnverified(w, r, userID, existing.ID) {
+		var ok bool
+		if budget, ok = h.allowNewUnverified(w, r, userID, existing.ID); !ok {
 			return
 		}
 		verified = 0
@@ -488,6 +496,7 @@ func (h *AlertHandler) UpdateContact(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.store.UpdateAlertContact(r.Context(), existing, verified, storedToken, maxUnverifiedEmailContacts); err != nil {
+		budget.refund() // not saved, so no verification email
 		if errors.Is(err, store.ErrTooManyUnverified) {
 			respondTooManyUnverified(w)
 			return
@@ -495,7 +504,7 @@ func (h *AlertHandler) UpdateContact(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, "alert contact not found")
 		return
 	}
-	sent := verifyToken != "" && h.sendVerificationEmail(r.Context(), existing.Value, verifyToken) == nil
+	sent := verifyToken != "" && h.sendVerificationEmail(r.Context(), existing.ID, existing.Value, verifyToken) == nil
 
 	respondJSON(w, http.StatusOK, contactResponse{AlertContact: existing, VerificationEmailSent: sent})
 }
@@ -697,7 +706,7 @@ func (h *AlertHandler) ResendVerification(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if err := h.sendVerificationEmail(r.Context(), email, token); err != nil {
+	if err := h.sendVerificationEmail(r.Context(), id, email, token); err != nil {
 		// The new link is stored (earlier links no longer verify), but the
 		// email did not leave: say so instead of "sent".
 		respondError(w, http.StatusBadGateway, verificationSendFailedMsg)
@@ -719,20 +728,21 @@ const verificationSendFailedMsg = "the verification email could not be sent; try
 // bounded by the alerter's 15 s SMTP send timeout).
 const verificationEmailTimeout = 30 * time.Second
 
-// sendVerificationEmail sends the verification link for token to to and
-// returns nil once the SMTP server accepted it. It runs in the request but
+// sendVerificationEmail sends the verification link for token to to (the
+// address of contact contactID, which is what the logs name) and returns nil
+// once the SMTP server accepted it. It runs in the request but
 // is not cut short if the client goes away (the token is already stored).
 // Errors are logged here; nothing is sent when SMTP is not configured or the
 // recipient is refused by the destination policy.
-func (h *AlertHandler) sendVerificationEmail(reqCtx context.Context, to, token string) error {
+func (h *AlertHandler) sendVerificationEmail(reqCtx context.Context, contactID int64, to, token string) error {
 	cfg := h.cfg
 	if !cfg.SMTPConfigured() {
-		slog.Warn("SMTP not configured, verification email not sent", "to", to)
+		slog.Warn("SMTP not configured, verification email not sent", "contact_id", contactID)
 		return errors.New("SMTP not configured")
 	}
 	// Defence in depth: the handlers check the policy before calling this.
 	if err := alerter.CheckRecipientPolicy(cfg.AllowPrivateTargets(), to); err != nil {
-		slog.Error("verification email recipient not allowed, not sent", "to", to, "error", err)
+		slog.Error("verification email recipient not allowed, not sent", "contact_id", contactID, "error", err)
 		return err
 	}
 
@@ -752,7 +762,7 @@ func (h *AlertHandler) sendVerificationEmail(reqCtx context.Context, to, token s
 
 	envFrom, msg, err := alerter.ComposeMail(from, to, subject, body)
 	if err != nil {
-		slog.Error("failed to compose verification email", "to", to, "error", err)
+		slog.Error("failed to compose verification email", "contact_id", contactID, "error", alerter.RedactRecipient(err.Error(), to))
 		return err
 	}
 
@@ -766,7 +776,7 @@ func (h *AlertHandler) sendVerificationEmail(reqCtx context.Context, to, token s
 		send = alerter.SendRawMail
 	}
 	if err := send(ctx, cfg, envFrom, to, msg); err != nil {
-		slog.Error("failed to send verification email", "to", to, "error", err)
+		slog.Error("failed to send verification email", "contact_id", contactID, "error", alerter.RedactRecipient(err.Error(), to))
 		return err
 	}
 	return nil

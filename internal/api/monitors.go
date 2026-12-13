@@ -3,6 +3,7 @@ package api
 import (
 	"bufio"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -979,6 +980,18 @@ func (h *MonitorHandler) Uptime(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hours := queryIntClamped(r, "hours", defaultUptimeHours, 1, maxUptimeHours)
+
+	// Ownership first, as DailyUptime: an unknown id and another user's
+	// monitor get the same 404, so the answer does not reveal which ids
+	// exist. Only a storage error is a 500.
+	if _, err := h.store.GetMonitor(r.Context(), id, userID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			respondError(w, http.StatusNotFound, "monitor not found")
+		} else {
+			respondError(w, http.StatusInternalServerError, "failed to calculate uptime")
+		}
+		return
+	}
 
 	pct, err := h.store.GetUptimePercentage(r.Context(), id, userID, hours)
 	if err != nil {

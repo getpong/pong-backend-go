@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/quotedprintable"
@@ -755,6 +756,69 @@ func TestContactUnverifiedCapAndCreateBudget(t *testing.T) {
 	}
 }
 
+// failingSaveStore fails the next failCreate creates and failUpdate updates
+// after the handler's checks, like a lost plan limit race or a database error.
+type failingSaveStore struct {
+	*memContactStore
+	failCreate, failUpdate int
+}
+
+func (s *failingSaveStore) CreateAlertContact(ctx context.Context, ac *model.AlertContact, verifyToken string, maxUnverified int) (*model.AlertContact, error) {
+	if s.failCreate > 0 {
+		s.failCreate--
+		return nil, errors.New("database is locked")
+	}
+	return s.memContactStore.CreateAlertContact(ctx, ac, verifyToken, maxUnverified)
+}
+
+func (s *failingSaveStore) UpdateAlertContact(ctx context.Context, ac *model.AlertContact, verified int, verifyToken string, maxUnverified int) error {
+	if s.failUpdate > 0 {
+		s.failUpdate--
+		return sql.ErrNoRows
+	}
+	return s.memContactStore.UpdateAlertContact(ctx, ac, verified, verifyToken, maxUnverified)
+}
+
+// A create or address change that is not saved sends no email, so it must not
+// use the per-user verification email budget (burst 5).
+func TestContactBudgetRefundedWhenNotSaved(t *testing.T) {
+	s := &failingSaveStore{memContactStore: newMemContactStore(), failCreate: 5}
+	h, _, mails := newContactHandler(t, verifyCfg(), s)
+
+	for i := range 5 {
+		if rec := createContact(h, 42, fmt.Sprintf(`{"type":"email","value":"f%d@example.com"}`, i)); rec.Code != http.StatusInternalServerError {
+			t.Fatalf("failing create %d: status %d (%s)", i, rec.Code, rec.Body.String())
+		}
+	}
+	expectNoMail(t, mails)
+	// The failed creates left the whole budget: 5 creates go through.
+	for i := range 5 {
+		if rec := createContact(h, 42, fmt.Sprintf(`{"type":"email","value":"v%d@example.com"}`, i)); rec.Code != http.StatusCreated {
+			t.Fatalf("create %d after failures: status %d (%s)", i, rec.Code, rec.Body.String())
+		}
+		expectMail(t, mails)
+	}
+	// Still charged on success: the sixth is refused.
+	assert429(t, createContact(h, 42, `{"type":"email","value":"v5@example.com"}`))
+
+	// Same for an address change that is not saved (user 7, fresh budget).
+	s.failUpdate = 5
+	c := s.add(model.AlertContact{UserID: 7, Type: "email", Value: "old@example.com", Verified: true})
+	for i := range 5 {
+		if rec := updateContact(h, 7, c.ID, fmt.Sprintf(`{"value":"n%d@example.com"}`, i)); rec.Code != http.StatusNotFound {
+			t.Fatalf("failing update %d: status %d (%s)", i, rec.Code, rec.Body.String())
+		}
+	}
+	expectNoMail(t, mails)
+	for i := range 5 {
+		if rec := createContact(h, 7, fmt.Sprintf(`{"type":"email","value":"w%d@example.com"}`, i)); rec.Code != http.StatusCreated {
+			t.Fatalf("user 7 create %d after failed updates: status %d (%s)", i, rec.Code, rec.Body.String())
+		}
+		expectMail(t, mails)
+	}
+	assert429(t, createContact(h, 7, `{"type":"email","value":"w5@example.com"}`))
+}
+
 func TestResendVerificationLimits(t *testing.T) {
 	s := newMemContactStore()
 	h, clk, mails := newContactHandler(t, verifyCfg(), s)
@@ -837,7 +901,7 @@ func TestResendVerificationRecipientPolicy(t *testing.T) {
 	}
 	expectMail(t, mails2)
 	// Defence in depth: the sender itself skips a refused recipient.
-	if err := h.sendVerificationEmail(context.Background(), "root@localhost", "tok"); err == nil {
+	if err := h.sendVerificationEmail(context.Background(), 1, "root@localhost", "tok"); err == nil {
 		t.Fatal("refused recipient reported as sent")
 	}
 	expectNoMail(t, mails)

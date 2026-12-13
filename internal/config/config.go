@@ -410,7 +410,12 @@ func (c *Config) loadUserLimits() error {
 		// A rate needs a burst of at least one request; USER_RATE_BURST=0
 		// alone does not disable the rate limit.
 		if os.Getenv("USER_RATE_BURST") != "" {
-			return errors.New("invalid USER_RATE_BURST 0 while USER_RATE_LIMIT is set: use USER_RATE_LIMIT=0 to disable the rate limit")
+			// The rate may be the default (Auth0 enabled, USER_RATE_LIMIT unset).
+			src := "USER_RATE_LIMIT"
+			if strings.TrimSpace(os.Getenv("USER_RATE_LIMIT")) == "" {
+				src = "default USER_RATE_LIMIT"
+			}
+			return fmt.Errorf("invalid USER_RATE_BURST 0 while the per-user rate limit is on (%s %d per minute): use USER_RATE_LIMIT=0 to disable the rate limit", src, c.UserRateLimit)
 		}
 		c.UserRateBurst = DefaultUserRateBurst
 	}

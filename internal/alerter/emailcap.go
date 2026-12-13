@@ -346,7 +346,7 @@ func (a *Alerter) summarize(ctx context.Context, contactID int64) {
 			lvl = slog.LevelError
 		}
 		slog.Log(ctx, lvl, "failed to send alert summary email, retrying later", "contact_id", contactID,
-			"retry_in", summarySpacing(fails), "consecutive_failures", fails, "error", err)
+			"retry_in", summarySpacing(fails), "consecutive_failures", fails, "error", redactRecipientErr(err, c.Value))
 	}
 }
 

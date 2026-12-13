@@ -31,7 +31,8 @@ func NewHeartbeatHandler(s store.APIStore) *HeartbeatHandler {
 // This is a PUBLIC endpoint (no auth required).
 // It records a ping for the heartbeat monitor holding the token: 200 when
 // recorded, 404 when no heartbeat monitor holds the token, 503 with
-// Retry-After when the ping could not be stored (nothing was written).
+// Retry-After when storing the ping failed (it may or may not have been
+// recorded, e.g. after a failed COMMIT; the client sends it again).
 func (h *HeartbeatHandler) Ping(w http.ResponseWriter, r *http.Request) {
 	token := r.PathValue("token")
 	if token == "" {
@@ -44,7 +45,7 @@ func (h *HeartbeatHandler) Ping(w http.ResponseWriter, r *http.Request) {
 	// its lock timeout) must not tell the client's job its token is wrong.
 	monitor, err := h.store.GetMonitorByHeartbeatToken(r.Context(), token)
 	if err != nil {
-		h.respondLookupError(w, r, token, err)
+		h.respondLookupError(w, r, 0, err)
 		return
 	}
 
@@ -72,7 +73,7 @@ func (h *HeartbeatHandler) Ping(w http.ResponseWriter, r *http.Request) {
 	// not at all (then the client is told to retry).
 	monitorID, err := h.store.RecordHeartbeatPing(r.Context(), token)
 	if err != nil {
-		h.respondLookupError(w, r, token, err)
+		h.respondLookupError(w, r, monitor.ID, err)
 		return
 	}
 
@@ -88,31 +89,30 @@ const heartbeatRetryAfterSeconds = 5
 
 // respondLookupError answers a ping whose token lookup or write failed: 404
 // when no heartbeat monitor holds the token, else 503 with Retry-After (the
-// ping was not recorded; the client may send it again).
-func (h *HeartbeatHandler) respondLookupError(w http.ResponseWriter, r *http.Request, token string, err error) {
+// ping may not have been recorded: a failed COMMIT has an unknown outcome;
+// the client sends it again). monitorID is the monitor found by the lookup,
+// 0 when the lookup itself failed.
+func (h *HeartbeatHandler) respondLookupError(w http.ResponseWriter, r *http.Request, monitorID int64, err error) {
 	if errors.Is(err, store.ErrMonitorNotFound) {
 		respondError(w, http.StatusNotFound, "invalid heartbeat token")
 		return
 	}
-	// The token is a credential: log only a short prefix. A client that gave
-	// up (or a server shutting down) is not a server error: SQLite's busy
-	// wait (up to 5 s) does not react to cancellation, so the request ends
-	// with the context's error after the wait.
+	// The token is a credential and never logged: only the monitor id, when
+	// the lookup found it. A client that gave up (or a server shutting down)
+	// is not a server error: SQLite's busy wait (up to 5 s) does not react to
+	// cancellation, so the request ends with the context's error after the
+	// wait.
+	attrs := []any{"error", err}
+	if monitorID != 0 {
+		attrs = append([]any{"monitor_id", monitorID}, attrs...)
+	}
 	if r.Context().Err() != nil {
-		slog.Info("heartbeat ping not recorded: request cancelled", "token_prefix", tokenPrefix(token), "error", err)
+		slog.Info("heartbeat ping may not be recorded: request cancelled", attrs...)
 	} else {
-		slog.Error("heartbeat ping not recorded", "token_prefix", tokenPrefix(token), "error", err)
+		slog.Error("heartbeat ping may not be recorded", attrs...)
 	}
 	w.Header().Set("Retry-After", strconv.Itoa(heartbeatRetryAfterSeconds))
-	respondError(w, http.StatusServiceUnavailable, "heartbeat not recorded: temporary server error, retry later")
-}
-
-// tokenPrefix returns the first characters of a heartbeat token for logs.
-func tokenPrefix(token string) string {
-	if len(token) > 6 {
-		return token[:6]
-	}
-	return ""
+	respondError(w, http.StatusServiceUnavailable, "heartbeat may not have been recorded: temporary server error, send it again later")
 }
 
 // PingGet handles GET /api/v1/heartbeat/{token} — same behaviour as Ping

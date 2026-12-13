@@ -57,10 +57,14 @@ func NewCORSMiddleware(origins []string) func(http.Handler) http.Handler {
 	}
 }
 
+// corsAllowHeaders are the request headers browsers may send cross-origin.
+// X-Secret carries a heartbeat monitor's secret (HeartbeatHandler.Ping).
+const corsAllowHeaders = "Content-Type, Authorization, X-Secret"
+
 func setCORSHeaders(h http.Header, origin string) {
 	h.Set("Access-Control-Allow-Origin", origin)
 	h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-	h.Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+	h.Set("Access-Control-Allow-Headers", corsAllowHeaders)
 	h.Set("Access-Control-Max-Age", "86400")
 	// Lets the cross-origin frontend read Retry-After on 429 and 503.
 	h.Set("Access-Control-Expose-Headers", "Retry-After")

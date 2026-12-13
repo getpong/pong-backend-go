@@ -224,4 +224,14 @@ func TestHeartbeatCancelledRequestNotLoggedAsError(t *testing.T) {
 	if !strings.Contains(buf.String(), "level=ERROR") {
 		t.Fatalf("a real storage error must be logged as an error:\n%s", buf.String())
 	}
+	// The token is never logged, not even a prefix: the monitor id when the
+	// lookup found it, nothing about the monitor otherwise.
+	if !strings.Contains(buf.String(), "monitor_id=1") || strings.Contains(buf.String(), "hb-tok") {
+		t.Fatalf("write failure log must name monitor_id and not the token:\n%s", buf.String())
+	}
+	buf.Reset()
+	ping(NewHeartbeatHandler(&hbErrStore{lookupErr: errors.New("disk I/O error")}), "hb-token-123")
+	if !strings.Contains(buf.String(), "level=ERROR") || strings.Contains(buf.String(), "monitor_id") || strings.Contains(buf.String(), "hb-tok") {
+		t.Fatalf("lookup failure log must carry neither a monitor id nor the token:\n%s", buf.String())
+	}
 }

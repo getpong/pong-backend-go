@@ -3,6 +3,7 @@ package alerter
 import (
 	"errors"
 	"net/url"
+	"regexp"
 )
 
 // RedactURL reduces a URL to its scheme and host (with port) so it can be
@@ -36,4 +37,24 @@ func redactURLError(err error) error {
 		}
 	}
 	return err
+}
+
+// RedactRecipient returns msg with every occurrence of the email address addr
+// (any letter case) replaced by "[recipient]", so an SMTP error can be logged
+// without the address: our own errors name the recipient ("send email to
+// ..."), and SMTP servers often quote it in their replies. The rest of the
+// message is kept, so the log still tells why the send failed.
+func RedactRecipient(msg, addr string) string {
+	if addr == "" {
+		return msg
+	}
+	return regexp.MustCompile("(?i)"+regexp.QuoteMeta(addr)).ReplaceAllLiteralString(msg, "[recipient]")
+}
+
+// redactRecipientErr is RedactRecipient for an error to log: nil stays nil.
+func redactRecipientErr(err error, addr string) any {
+	if err == nil {
+		return nil
+	}
+	return RedactRecipient(err.Error(), addr)
 }

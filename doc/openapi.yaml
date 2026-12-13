@@ -246,7 +246,8 @@ components:
         dns_resolver:
           type: string
           nullable: true
-          description: Optional custom DNS resolver (e.g. "1.1.1.1" or "8.8.8.8:53"). Defaults to the server's tenant resolvers (TENANT_DNS_RESOLVERS: 8.8.8.8 and 1.1.1.1 by default when private targets are refused, otherwise the system resolver).
+          description: >-
+            Optional custom DNS resolver (e.g. "1.1.1.1" or "8.8.8.8:53"). Defaults to the server's tenant resolvers (TENANT_DNS_RESOLVERS: 8.8.8.8 and 1.1.1.1 by default when private targets are refused, otherwise the system resolver).
           example: "1.1.1.1"
 
     MonitorCreate:
@@ -355,7 +356,8 @@ components:
           example: "93.184.216.34"
         dns_resolver:
           type: string
-          description: Optional custom DNS resolver (e.g. "1.1.1.1"). Defaults to the server's tenant resolvers (TENANT_DNS_RESOLVERS: 8.8.8.8 and 1.1.1.1 by default when private targets are refused, otherwise the system resolver).
+          description: >-
+            Optional custom DNS resolver (e.g. "1.1.1.1"). Defaults to the server's tenant resolvers (TENANT_DNS_RESOLVERS: 8.8.8.8 and 1.1.1.1 by default when private targets are refused, otherwise the system resolver).
           example: "1.1.1.1"
         alert_contact_ids:
           type: array
@@ -870,6 +872,40 @@ components:
           example:
             error: "invalid request body"
 
+    TooManyRequests:
+      description: >-
+        Rate limit exceeded (on authenticated endpoints, the per-user limits
+        described in the introduction, or the endpoint's own limit). Wait the
+        number of seconds in the Retry-After header, then retry.
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying (at least 1).
+          schema:
+            type: integer
+            minimum: 1
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: "rate limit exceeded"
+
+    TooManyRequestsText:
+      description: >-
+        Too many requests from this client. Wait the number of seconds in the
+        Retry-After header, then retry.
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying (at least 1).
+          schema:
+            type: integer
+            minimum: 1
+      content:
+        text/plain:
+          schema:
+            type: string
+          example: "Too many requests. Please try again in 3 seconds.\n"
+
 paths:
   # ---------- Health ----------
   /healthz:
@@ -914,6 +950,8 @@ paths:
                       $ref: "#/components/schemas/Monitor"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
     post:
       operationId: createMonitor
@@ -979,6 +1017,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   /api/v1/monitors/{id}:
     get:
@@ -999,6 +1039,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
     put:
       operationId: updateMonitor
@@ -1032,6 +1074,8 @@ paths:
                 $ref: "#/components/schemas/Error"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
     delete:
       operationId: deleteMonitor
@@ -1047,6 +1091,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   /api/v1/monitors/{id}/pause:
     post:
@@ -1072,6 +1118,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   /api/v1/monitors/{id}/resume:
     post:
@@ -1109,6 +1157,8 @@ paths:
                 $ref: "#/components/schemas/Error"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   /api/v1/monitors/{id}/check:
     post:
@@ -1136,6 +1186,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   /api/v1/monitors/{id}/reset:
     post:
@@ -1163,6 +1215,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   /api/v1/monitors/{id}/results:
     get:
@@ -1218,6 +1272,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   /api/v1/monitors/{id}/uptime:
     get:
@@ -1236,12 +1292,16 @@ paths:
         - $ref: "#/components/parameters/MonitorId"
         - name: hours
           in: query
-          description: Number of hours to calculate uptime over.
           schema:
             type: integer
             default: 24
             minimum: 1
+            maximum: 8784
             example: 24
+          description: >-
+            Number of hours to calculate uptime over. Values outside 1-8784
+            (a year) are clamped; a value that is not an integer means the
+            default.
       responses:
         "200":
           description: Uptime percentage for the specified period.
@@ -1264,10 +1324,34 @@ paths:
                     format: double
                     description: Uptime percentage (0-100).
                     example: 99.98
+        "400":
+          description: Invalid monitor id.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
-          $ref: "#/components/responses/NotFound"
+          description: >-
+            "monitor not found": no monitor with this id, or it belongs to
+            another user (the same answer for both).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: "monitor not found"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          description: The uptime could not be calculated (storage error).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: "failed to calculate uptime"
 
   /api/v1/monitors/{id}/uptime/daily:
     get:
@@ -1310,6 +1394,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   /api/v1/uptime/daily:
     get:
@@ -1399,6 +1485,8 @@ paths:
                 $ref: "#/components/schemas/Error"
               example:
                 error: "monitor not found"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   # ---------- Alert Contacts ----------
   /api/v1/alert-contacts:
@@ -1414,14 +1502,16 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [contacts]
+                required: [alert_contacts]
                 properties:
-                  contacts:
+                  alert_contacts:
                     type: array
                     items:
                       $ref: "#/components/schemas/AlertContact"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
     post:
       operationId: createAlertContact
@@ -1493,6 +1583,20 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+          description: >-
+            The per-user verification email budget is used up (email
+            contacts when verification is required and SMTP is configured:
+            5, then 5 per hour, shared with address changes and resends; a
+            contact that is not saved gives its unit back), or the per-user
+            limits.
+        "500":
+          description: The contact could not be saved.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   /api/v1/alert-contacts/{id}:
     put:
@@ -1522,8 +1626,36 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: >-
+            The new address would exceed the cap of unverified email contacts
+            (only when the address, or the type to email, changes and
+            verification is required).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: "too many unverified email contacts (at most 10): verify or delete some before adding another address"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+          description: >-
+            An address change needs a verification email and the per-user
+            verification email budget is used up (5, then 5 per hour, shared
+            with new email contacts and resends), or the per-user limits.
+        "500":
+          description: >-
+            The user's alert contacts could not be read (checked when the
+            address, or the type to email, changes and verification is
+            required).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: "failed to list alert contacts"
 
     delete:
       operationId: deleteAlertContact
@@ -1539,6 +1671,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   /api/v1/alert-contacts/{id}/test:
     post:
@@ -1562,10 +1696,36 @@ paths:
                   status:
                     type: string
                     example: "sent"
+        "400":
+          description: Invalid contact id.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: >-
+            The contact is an unverified email contact and verification is
+            required: open the link in the verification email (or resend it)
+            first.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+          description: >-
+            Too many test alerts: per contact 3, then 1 per 20 seconds; per
+            user 10, then 10 per hour; or the per-user limits.
+        "500":
+          description: The contacts could not be read.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "502":
           description: Test alert delivery failed.
           content:
@@ -1603,11 +1763,11 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "429":
-          description: Too many resends (Retry-After header, seconds).
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
+          $ref: "#/components/responses/TooManyRequests"
+          description: >-
+            Too many resends: one per minute per contact, and the per-user
+            verification email budget (5, then 5 per hour, shared with new
+            email contacts and address changes), or the per-user limits.
         "502":
           description: |
             The SMTP server did not accept the verification email. A new link
@@ -1630,13 +1790,15 @@ paths:
 
   /verify-email/{token}:
     get:
-      operationId: verifyEmail
+      operationId: verifyEmailPage
       tags: [Alert Contacts]
-      summary: Verify email address
+      summary: Show the email verification page
       description: |
-        Verifies an email alert contact by token. This is a public endpoint
-        accessed by clicking the link in the verification email. Returns an
-        HTML confirmation page.
+        The page the link in the verification email opens. Public. It changes
+        nothing (mail security scanners fetch links): for a well-formed,
+        unexpired token it shows an HTML page with a button that POSTs to the
+        same URL, which verifies. Whether the token is known or already used
+        is only checked by the POST.
       security: []
       parameters:
         - name: token
@@ -1647,13 +1809,57 @@ paths:
             type: string
       responses:
         "200":
-          description: Email verified. Returns HTML confirmation page.
+          description: HTML confirmation page with the button that verifies.
           content:
             text/html:
               schema:
                 type: string
         "404":
-          description: Invalid or expired verification token.
+          description: Malformed or expired verification token (plain text).
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: "invalid or expired verification link"
+        "429":
+          $ref: "#/components/responses/TooManyRequestsText"
+
+    post:
+      operationId: verifyEmail
+      tags: [Alert Contacts]
+      summary: Verify email address
+      description: |
+        Verifies the email alert contact the token was issued for (sent by
+        the button of the GET page; the unguessable token is the
+        credential, no request body). Public. The token is single use and
+        verifies only the address it was mailed to.
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          description: Verification token from the email link.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Email verified. Returns an HTML confirmation page.
+          content:
+            text/html:
+              schema:
+                type: string
+        "404":
+          description: >-
+            Unknown, malformed, expired or already used token, or the
+            contact's address changed since the email was sent (plain text,
+            the same answer for all of them).
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: "invalid or expired verification link"
+        "429":
+          $ref: "#/components/responses/TooManyRequestsText"
 
   # ---------- Status Pages ----------
   /api/v1/status-pages:
@@ -1677,6 +1883,8 @@ paths:
                       $ref: "#/components/schemas/StatusPage"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
     post:
       operationId: createStatusPage
@@ -1703,6 +1911,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   /api/v1/status-pages/{id}:
     get:
@@ -1723,6 +1933,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
     put:
       operationId: updateStatusPage
@@ -1753,6 +1965,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
     delete:
       operationId: deleteStatusPage
@@ -1768,6 +1982,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   # ---------- Heartbeat (Public) ----------
   # ---------- API Keys ----------
@@ -1792,6 +2008,8 @@ paths:
                       $ref: "#/components/schemas/APIKey"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
     post:
       operationId: createAPIKey
@@ -1825,6 +2043,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   /api/v1/api-keys/{id}:
     delete:
@@ -1841,6 +2061,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   # ---------- Heartbeat ----------
 
@@ -1891,12 +2113,13 @@ paths:
               example:
                 error: "invalid heartbeat token"
         "429":
-          description: Too many pings (Retry-After header, seconds).
+          $ref: "#/components/responses/TooManyRequests"
         "503":
           description: |
-            The ping could not be recorded (temporary server error, e.g. the
-            database was busy); nothing was written. Retry after the number
-            of seconds in the Retry-After header.
+            Temporary server error (e.g. the database was busy): the ping may
+            not have been recorded (a failed commit has an unknown outcome).
+            Send it again after the number of seconds in the Retry-After
+            header.
           headers:
             Retry-After:
               schema:
@@ -1906,7 +2129,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
               example:
-                error: "heartbeat not recorded: temporary server error, retry later"
+                error: "heartbeat may not have been recorded: temporary server error, send it again later"
 
     post:
       operationId: pingHeartbeatPost
@@ -1954,12 +2177,13 @@ paths:
               example:
                 error: "invalid heartbeat token"
         "429":
-          description: Too many pings (Retry-After header, seconds).
+          $ref: "#/components/responses/TooManyRequests"
         "503":
           description: |
-            The ping could not be recorded (temporary server error, e.g. the
-            database was busy); nothing was written. Retry after the number
-            of seconds in the Retry-After header.
+            Temporary server error (e.g. the database was busy): the ping may
+            not have been recorded (a failed commit has an unknown outcome).
+            Send it again after the number of seconds in the Retry-After
+            header.
           headers:
             Retry-After:
               schema:
@@ -1969,7 +2193,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
               example:
-                error: "heartbeat not recorded: temporary server error, retry later"
+                error: "heartbeat may not have been recorded: temporary server error, send it again later"
 
   # ---------- Public Status Page ----------
   /status/{token}:
@@ -1992,6 +2216,11 @@ paths:
                 type: string
         "404":
           description: Status page not found.
+        "429":
+          $ref: "#/components/responses/TooManyRequestsText"
+          description: >-
+            Too many requests from this client (per-IP view limit, shared by
+            GET and POST; on POST also the password attempt limits).
 
     post:
       operationId: submitStatusPagePassword
@@ -2023,6 +2252,11 @@ paths:
                 type: string
         "404":
           description: Status page not found.
+        "429":
+          $ref: "#/components/responses/TooManyRequestsText"
+          description: >-
+            Too many requests from this client (per-IP view limit, shared by
+            GET and POST; on POST also the password attempt limits).
 
   # ---------- Admin ----------
   /api/v1/admin/stats:
@@ -2051,6 +2285,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           description: Not found (non-admin users receive 404).
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   /api/v1/admin/users:
     get:
@@ -2098,6 +2334,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           description: Not found (non-admin users).
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   /api/v1/admin/users/{id}/plan:
     put:
@@ -2108,7 +2346,8 @@ paths:
         Updates a user's subscription plan. Requires admin role.
         With `ENFORCE_PLAN_LIMITS=true`, the same transaction raises to the new
         plan's minimum the interval of the user's monitors below it, and the
-        answer also reports the user's counts against the new limits. Nothing
+        answer also reports, when available (they are omitted if counting
+        fails), the user's counts against the new limits. Nothing
         is deleted or paused: a user left above a count cannot create more (nor
         resume paused monitors past the monitor count) until under it.
       parameters:
@@ -2143,25 +2382,27 @@ paths:
                     description: Only with plan limits enforced. Monitors whose interval was raised to the plan's minimum.
                   monitors:
                     type: integer
-                    description: Only with plan limits enforced.
+                    description: Only with plan limits enforced, when available.
                   max_monitors:
                     type: integer
-                    description: Only with plan limits enforced; -1 means unlimited.
+                    description: Only with plan limits enforced, when the counts are available; -1 means unlimited.
                   alert_contacts:
                     type: integer
-                    description: Only with plan limits enforced.
+                    description: Only with plan limits enforced, when available.
                   max_alert_contacts:
                     type: integer
-                    description: Only with plan limits enforced; -1 means unlimited.
+                    description: Only with plan limits enforced, when the counts are available; -1 means unlimited.
                   over_limit:
                     type: boolean
-                    description: Only with plan limits enforced. The user holds more monitors or alert contacts than the plan allows.
+                    description: Only with plan limits enforced, when the counts are available. The user holds more monitors or alert contacts than the plan allows.
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   /api/v1/admin/waitlist:
     get:
@@ -2192,3 +2433,5 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           description: Not found (non-admin users).
+        "429":
+          $ref: "#/components/responses/TooManyRequests"

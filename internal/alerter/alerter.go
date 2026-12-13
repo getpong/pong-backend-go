@@ -629,6 +629,11 @@ func (a *Alerter) deliver(ctx context.Context, event model.StateChangeEvent, con
 	}
 
 	status, detail, sendErr := a.attempt(ctx, event, contact, note)
+	// Email errors name the recipient: logs carry the contact id instead.
+	logErr, logDetail := any(sendErr), detail
+	if contact.Type == "email" {
+		logErr, logDetail = redactRecipientErr(sendErr, contact.Value), RedactRecipient(detail, contact.Value)
+	}
 
 	if sendErr != nil && ctx.Err() != nil {
 		a.countDropped(1)
@@ -636,7 +641,7 @@ func (a *Alerter) deliver(ctx context.Context, event model.StateChangeEvent, con
 			"type", contact.Type,
 			"contact_id", contact.ID,
 			"monitor_id", event.Monitor.ID,
-			"error", sendErr,
+			"error", logErr,
 		)
 		return
 	}
@@ -653,15 +658,15 @@ func (a *Alerter) deliver(ctx context.Context, event model.StateChangeEvent, con
 			"type", contact.Type,
 			"contact_id", contact.ID,
 			"monitor_id", event.Monitor.ID,
-			"detail", detail,
+			"detail", logDetail,
 		)
 	default:
 		slog.Error("failed to send alert",
 			"type", contact.Type,
 			"contact_id", contact.ID,
 			"monitor_id", event.Monitor.ID,
-			"error", sendErr,
-			"detail", detail,
+			"error", logErr,
+			"detail", logDetail,
 		)
 	}
 

@@ -328,6 +328,14 @@ func (g rateGrant) succeeded() {
 	}
 }
 
+// refund gives back every token of the grant, for a request whose action did
+// not happen after all (for example a failed insert).
+func (g rateGrant) refund() {
+	for _, t := range g.taken {
+		t.rule.limiter.Refund(t.key)
+	}
+}
+
 // acquire applies the rules to r. If any denies, it writes the over-limit
 // response and returns false. A nil rateLimiter allows everything.
 func (rl *rateLimiter) acquire(w http.ResponseWriter, r *http.Request) (rateGrant, bool) {

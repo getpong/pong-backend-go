@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/getpong/pong-backend-go/internal/config"
@@ -63,7 +64,7 @@ func TestCORSRestrictedOrigins(t *testing.T) {
 	// Preflight: allowed origin gets 204 with methods and headers.
 	rec := do(h, http.MethodOptions, "/api/v1/monitors/1", "192.0.2.70:1", nil, preflight("http://localhost:4200"))
 	if rec.Code != http.StatusNoContent || rec.Header().Get("Access-Control-Allow-Origin") != "http://localhost:4200" ||
-		rec.Header().Get("Access-Control-Allow-Methods") == "" || rec.Header().Get("Access-Control-Allow-Headers") != "Content-Type, Authorization" ||
+		rec.Header().Get("Access-Control-Allow-Methods") == "" || rec.Header().Get("Access-Control-Allow-Headers") != "Content-Type, Authorization, X-Secret" ||
 		!hasVaryOrigin(rec.Header()) {
 		t.Fatalf("allowed preflight: %d %v", rec.Code, rec.Header())
 	}
@@ -104,6 +105,10 @@ func TestCORSPublicEndpoints(t *testing.T) {
 			t.Fatalf("%s %s: Retry-After not exposed", tc.method, tc.path)
 		}
 	}
+	// A browser ping with a heartbeat secret: the preflight must allow the
+	// X-Secret header (HeartbeatHandler.Ping reads it), from any origin.
+	assertHeartbeatSecretPreflight(t, h)
+
 	for _, path := range []string{"/status/whatever", "/verify-email/whatever"} {
 		rec := do(h, http.MethodGet, path, "192.0.2.71:1", nil, origin(appOrigin))
 		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
@@ -125,5 +130,26 @@ func TestCORSUnsetAllowsAny(t *testing.T) {
 	NewCORSMiddleware(nil)(http.NotFoundHandler()).ServeHTTP(rec, httptest.NewRequest(http.MethodOptions, "/api/v1/monitors", nil))
 	if rec.Code != http.StatusNoContent || rec.Header().Get("Access-Control-Allow-Origin") != "*" {
 		t.Fatalf("preflight: %d %v", rec.Code, rec.Header())
+	}
+	assertHeartbeatSecretPreflight(t, h)
+}
+
+// assertHeartbeatSecretPreflight checks that a cross-origin preflight for a
+// heartbeat ping carrying X-Secret is allowed.
+func assertHeartbeatSecretPreflight(t *testing.T, h http.Handler) {
+	t.Helper()
+	rec := do(h, http.MethodOptions, "/api/v1/heartbeat/hb-token", "192.0.2.73:1", nil, func(r *http.Request) {
+		r.Header.Set("Origin", "https://ci.example.org")
+		r.Header.Set("Access-Control-Request-Method", "POST")
+		r.Header.Set("Access-Control-Request-Headers", "x-secret")
+	})
+	allowed := false
+	for _, v := range strings.Split(rec.Header().Get("Access-Control-Allow-Headers"), ",") {
+		if strings.EqualFold(strings.TrimSpace(v), "X-Secret") {
+			allowed = true
+		}
+	}
+	if rec.Code != http.StatusNoContent || rec.Header().Get("Access-Control-Allow-Origin") != "*" || !allowed {
+		t.Fatalf("heartbeat preflight with X-Secret: %d %v", rec.Code, rec.Header())
 	}
 }

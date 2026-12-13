@@ -77,3 +77,17 @@ func TestSendErrorsDoNotLeakWebhookURL(t *testing.T) {
 		t.Fatalf("refused destination no longer recognised: %v", err)
 	}
 }
+
+func TestRedactRecipient(t *testing.T) {
+	err := errors.New("send email to ops@Example.com: 550 5.1.1 <OPS@example.com>: Recipient address rejected")
+	got := RedactRecipient(err.Error(), "ops@example.com")
+	if want := "send email to [recipient]: 550 5.1.1 <[recipient]>: Recipient address rejected"; got != want {
+		t.Fatalf("RedactRecipient = %q, want %q", got, want)
+	}
+	if got := RedactRecipient("a.b@x.com axb@x.com", "a.b@x.com"); got != "[recipient] axb@x.com" {
+		t.Fatalf("address must match literally: %q", got)
+	}
+	if redactRecipientErr(nil, "ops@example.com") != nil {
+		t.Fatal("nil error must stay nil")
+	}
+}

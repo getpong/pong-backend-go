@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -734,4 +735,41 @@ func TestStatusFiguresCacheDayOfComputation(t *testing.T) {
 	if f, _, ok := c.get(k); !ok || f.daily[0].Date != "2026-12-13" {
 		t.Fatalf("entry of the new day not served: %+v %v", f, ok)
 	}
+}
+
+// GET /monitors/{id}/uptime: an unknown id and another user's monitor get the
+// same 404 (the answer does not tell which ids exist); a storage error on
+// the ownership lookup is a 500.
+func TestUptimeEndpointOwnership(t *testing.T) {
+	e := newUptimeEnv(t)
+	code, body := e.get(t, e.key, fmt.Sprintf("/api/v1/monitors/%d/uptime", e.mons[0]))
+	if code != http.StatusOK {
+		t.Fatalf("own monitor: %d %s", code, body)
+	}
+	var unknown, foreign []byte
+	code, unknown = e.get(t, e.key, "/api/v1/monitors/999999/uptime")
+	if code != http.StatusNotFound {
+		t.Fatalf("unknown id: %d %s", code, unknown)
+	}
+	code, foreign = e.get(t, e.key, fmt.Sprintf("/api/v1/monitors/%d/uptime", e.otherMon))
+	if code != http.StatusNotFound {
+		t.Fatalf("other user's monitor: %d %s", code, foreign)
+	}
+	if !bytes.Equal(unknown, foreign) || !strings.Contains(string(unknown), "monitor not found") {
+		t.Fatalf("unknown and foreign answers differ or are not 'monitor not found': %s / %s", unknown, foreign)
+	}
+
+	h := NewMonitorHandler(&uptimeLookupErrStore{}, &config.Config{})
+	rec := httptest.NewRecorder()
+	h.Uptime(rec, userReq(http.MethodGet, "/api/v1/monitors/1/uptime", 42, "", "id", "1"))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("storage error: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// uptimeLookupErrStore fails the monitor lookup with a storage error.
+type uptimeLookupErrStore struct{ store.APIStore }
+
+func (uptimeLookupErrStore) GetMonitor(context.Context, int64, int64) (*model.Monitor, error) {
+	return nil, errors.New("disk I/O error")
 }
