@@ -57,6 +57,10 @@ curl -X POST http://localhost:8080/api/v1/monitors \
 curl http://localhost:8080/api/v1/monitors/1/uptime \
   -H "Authorization: Bearer $ADMIN_API_KEY"
 
+# Check results of one UTC day (newest first, paginated within the day)
+curl "http://localhost:8080/api/v1/monitors/1/results?day=2026-02-03&limit=50&offset=0" \
+  -H "Authorization: Bearer $ADMIN_API_KEY"
+
 # Daily uptime of all your monitors for the last 30 days, in one request
 curl "http://localhost:8080/api/v1/uptime/daily?days=30" \
   -H "Authorization: Bearer $ADMIN_API_KEY"
@@ -68,6 +72,8 @@ curl http://localhost:8080/api/v1/heartbeat/YOUR_TOKEN
 A heartbeat ping answers `200` once recorded, `404` only when no heartbeat monitor has the token, and `503` with `Retry-After` (seconds) when the server could not confirm it was recorded (for example a database busy for more than its 5 second lock timeout; rarely, a failed commit whose outcome is unknown): send it again. `curl --retry 3` retries a `503` and honours `Retry-After`.
 
 Daily uptime timelines (`GET /api/v1/monitors/{id}/uptime/daily`, `GET /api/v1/uptime/daily` and the public status pages) use UTC days. `GET /api/v1/uptime/daily` returns the timelines of all your monitors, or of those listed in `ids` (`?ids=1,2,3`, at most 500), ordered by monitor id, each exactly as the per-monitor endpoint returns it (`days` defaults to 90 and is clamped to 1-365); it answers `404` if a listed monitor is not yours. One answer holds at most 100,000 day entries (monitors × days: for example 3,333 monitors at 30 days, 1,111 at 90, 273 at 365), under 8 MB of JSON; a larger request, with or without `ids`, answers `400` (`too much data: ...`): ask for fewer days or split the monitors with `ids`. A day without checks shows 100% with `total_checks: 0`.
+
+Check results (`GET /api/v1/monitors/{id}/results`, `limit` 1-500, default 50, and `offset`) can be limited to one UTC day, the day of a timeline bar, with `day=YYYY-MM-DD`: `total` then counts that day's results and the answer echoes `"day"`; a day without stored results gives an empty list, any other `day` value (also `day=`) answers `400` (`invalid day: use YYYY-MM-DD`). Without `day` the answer is unchanged. An unknown monitor and another user's monitor both answer `404` (`monitor not found`).
 
 Full API documentation: [docs.getpong.dev](https://docs.getpong.dev)
 

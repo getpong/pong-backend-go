@@ -2109,20 +2109,36 @@ func (s *SQLiteStore) InsertCheckResult(ctx context.Context, cr *model.CheckResu
 	return err
 }
 
-func (s *SQLiteStore) ListCheckResults(ctx context.Context, monitorID, userID int64, limit, offset int) ([]model.CheckResult, int, error) {
+func (s *SQLiteStore) ListCheckResults(ctx context.Context, monitorID, userID int64, day *time.Time, limit, offset int) ([]model.CheckResult, int, error) {
 	// Verify ownership.
 	var ownerID int64
 	err := s.db.QueryRowContext(ctx, "SELECT user_id FROM monitors WHERE id = ?", monitorID).Scan(&ownerID)
-	if err != nil {
-		return nil, 0, fmt.Errorf("monitor not found: %w", err)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && ownerID != userID) {
+		return nil, 0, ErrMonitorNotFound
 	}
-	if ownerID != userID {
-		return nil, 0, fmt.Errorf("monitor not found")
+	if err != nil {
+		return nil, 0, err
+	}
+
+	// A day is a text range on checked_at ('YYYY-MM-DD' <= checked_at <
+	// next 'YYYY-MM-DD'): every value starting with the day sorts inside it,
+	// whatever follows (fractional seconds, another separator), so it selects
+	// what substr(checked_at,1,10) = day selects (the daily_uptime day) while
+	// staying a range on the (monitor_id, checked_at) index.
+	where, args := "monitor_id = ?", []any{monitorID}
+	if day != nil {
+		d := day.UTC()
+		next := time.Date(d.Year(), d.Month(), d.Day()+1, 0, 0, 0, 0, time.UTC).Format(DayFormat)
+		if d.Year() == 9999 && d.Month() == 12 && d.Day() == 31 {
+			next = "9999-12-32" // "10000-01-01" would sort before the day
+		}
+		where += " AND checked_at >= ? AND checked_at < ?"
+		args = append(args, d.Format(DayFormat), next)
 	}
 
 	var total int
 	err = s.db.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM check_results WHERE monitor_id = ?", monitorID,
+		"SELECT COUNT(*) FROM check_results WHERE "+where, args...,
 	).Scan(&total)
 	if err != nil {
 		return nil, 0, err
@@ -2130,9 +2146,9 @@ func (s *SQLiteStore) ListCheckResults(ctx context.Context, monitorID, userID in
 
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, monitor_id, status, latency_ms, status_code, message, region, checked_at
-		FROM check_results WHERE monitor_id = ?
+		FROM check_results WHERE `+where+`
 		ORDER BY checked_at DESC LIMIT ? OFFSET ?`,
-		monitorID, limit, offset,
+		append(args, limit, offset)...,
 	)
 	if err != nil {
 		return nil, 0, err
@@ -2202,8 +2218,8 @@ func (s *SQLiteStore) uptimeCounts(ctx context.Context, monitorID int64, hours i
 	}
 	now = now.UTC()
 	start := now.AddDate(0, 0, -(hours / 24)).Add(-time.Duration(hours%24) * time.Hour)
-	firstDay := start.Format(dayFormat)
-	nextDay := time.Date(start.Year(), start.Month(), start.Day()+1, 0, 0, 0, 0, time.UTC).Format(dayFormat)
+	firstDay := start.Format(DayFormat)
+	nextDay := time.Date(start.Year(), start.Month(), start.Day()+1, 0, 0, 0, 0, time.UTC).Format(DayFormat)
 	err = s.db.QueryRowContext(ctx,
 		`SELECT COALESCE(SUM(t), 0), COALESCE(SUM(u), 0) FROM (
 			SELECT COUNT(*) AS t, SUM(status = 'up') AS u FROM check_results
@@ -2739,7 +2755,8 @@ func (s *SQLiteStore) AddToWaitlist(ctx context.Context, email string) error {
 // the counts its raw rows had (PruneDailyUptime deletes rollup rows past
 // max(RETENTION_DAYS, DailyUptimeMinKeepDays)).
 
-const dayFormat = "2006-01-02"
+// DayFormat is a UTC day as daily_uptime stores it (YYYY-MM-DD).
+const DayFormat = "2006-01-02"
 
 // dayCounts are the counts of one rollup row.
 type dayCounts struct{ total, up int }
@@ -2747,7 +2764,7 @@ type dayCounts struct{ total, up int }
 // dailyWindow returns the first and last day (UTC) of a timeline of days
 // days ending today. With days < 1 the first day is after the last.
 func dailyWindow(now time.Time, days int) (first, last string) {
-	return now.AddDate(0, 0, -days+1).Format(dayFormat), now.Format(dayFormat)
+	return now.AddDate(0, 0, -days+1).Format(DayFormat), now.Format(DayFormat)
 }
 
 // fillDaily builds the timeline of days days ending today from the counts by
@@ -2757,7 +2774,7 @@ func fillDaily(now time.Time, days int, byDay map[string]dayCounts) []model.Dail
 	start := now.AddDate(0, 0, -days+1)
 	var result []model.DailyUptime
 	for d := start; !d.After(now); d = d.AddDate(0, 0, 1) {
-		date := d.Format(dayFormat)
+		date := d.Format(DayFormat)
 		c := byDay[date]
 		pct := 100.0
 		if c.total > 0 {
@@ -2895,7 +2912,7 @@ func (s *SQLiteStore) PruneDailyUptime(ctx context.Context, retentionDays int) (
 	if retentionDays < 1 {
 		return 0, fmt.Errorf("prune daily uptime: retention of %d days refused (must be at least 1)", retentionDays)
 	}
-	cutoff := time.Now().UTC().AddDate(0, 0, -max(retentionDays, DailyUptimeMinKeepDays)).Format(dayFormat)
+	cutoff := time.Now().UTC().AddDate(0, 0, -max(retentionDays, DailyUptimeMinKeepDays)).Format(DayFormat)
 
 	rows, err := s.db.QueryContext(ctx, "SELECT DISTINCT monitor_id FROM daily_uptime WHERE day < ?", cutoff)
 	if err != nil {

@@ -124,9 +124,9 @@ func legacyDailyUptime(ctx context.Context, s *SQLiteStore, monitorID int64, day
 func sameUTCDay(t *testing.T, f func()) {
 	t.Helper()
 	for i := 0; i < 3; i++ {
-		day := time.Now().UTC().Format(dayFormat)
+		day := time.Now().UTC().Format(DayFormat)
 		f()
-		if time.Now().UTC().Format(dayFormat) == day {
+		if time.Now().UTC().Format(DayFormat) == day {
 			return
 		}
 	}
@@ -369,8 +369,8 @@ func TestDailyUptimeSurvivesPruning(t *testing.T) {
 	}
 	raw := rawDaily(t, f.s)
 	// Days after the cutoff's day are whole, days before it are gone.
-	firstFull := afterPrune.AddDate(0, 0, -29).Format(dayFormat)
-	lastGone := beforePrune.AddDate(0, 0, -31).Format(dayFormat)
+	firstFull := afterPrune.AddDate(0, 0, -29).Format(DayFormat)
+	lastGone := beforePrune.AddDate(0, 0, -31).Format(DayFormat)
 	for k, c := range before {
 		switch {
 		case k.day >= firstFull && raw[k] != c:
@@ -425,7 +425,7 @@ func TestDailyUptimeSurvivesPruning(t *testing.T) {
 		t.Fatalf("retention 30: deleted %d, %v (want the 400- and 367-day-old rows)", n, err)
 	}
 	roll := rollupRows(t, f.s)
-	if _, ok := roll[rollupKey{f.mons[1], now.AddDate(0, 0, -365).Format(dayFormat)}]; !ok {
+	if _, ok := roll[rollupKey{f.mons[1], now.AddDate(0, 0, -365).Format(DayFormat)}]; !ok {
 		t.Fatal("the row 365 days old was deleted")
 	}
 	for k := range before {

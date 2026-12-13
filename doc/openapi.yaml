@@ -1223,25 +1223,42 @@ paths:
       operationId: listCheckResults
       tags: [Monitors]
       summary: List check results
-      description: Returns paginated check results for a monitor, ordered by most recent first.
+      description: >-
+        Returns paginated check results for a monitor, ordered by most recent
+        first. With `day`, only the results of that UTC day (the day of the
+        daily uptime timeline), paginated within the day. An unknown monitor
+        and another user's monitor both answer 404 "monitor not found".
       parameters:
         - $ref: "#/components/parameters/MonitorId"
+        - name: day
+          in: query
+          description: >-
+            Only results checked on this UTC day, written exactly as
+            YYYY-MM-DD (a real calendar date). Any other value, an empty one
+            (`day=`) included, answers 400. Repeated, the first one counts. A
+            day without stored results (never checked, or older than the
+            server's retention) answers an empty list with total 0.
+          schema:
+            type: string
+            format: date
+            example: "2026-02-03"
         - name: limit
           in: query
-          description: Maximum number of results to return.
+          description: Maximum number of results to return (out of range values are clamped).
           schema:
             type: integer
             default: 50
             minimum: 1
-            maximum: 1000
+            maximum: 500
             example: 50
         - name: offset
           in: query
-          description: Number of results to skip for pagination.
+          description: Number of results to skip for pagination (out of range values are clamped).
           schema:
             type: integer
             default: 0
             minimum: 0
+            maximum: 10000000
             example: 0
       responses:
         "200":
@@ -1258,8 +1275,15 @@ paths:
                       $ref: "#/components/schemas/CheckResult"
                   total:
                     type: integer
-                    description: Total number of results available.
+                    description: >-
+                      Total number of results available (with `day`, of that
+                      day).
                     example: 1440
+                  day:
+                    type: string
+                    format: date
+                    description: The requested day, only present when `day` was given.
+                    example: "2026-02-03"
                   limit:
                     type: integer
                     description: Maximum results returned per page.
@@ -1268,10 +1292,24 @@ paths:
                     type: integer
                     description: Number of results skipped.
                     example: 0
+        "400":
+          description: Invalid `day`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: "invalid day: use YYYY-MM-DD"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
-          $ref: "#/components/responses/NotFound"
+          description: The monitor does not exist or is not yours.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: "monitor not found"
         "429":
           $ref: "#/components/responses/TooManyRequests"
 

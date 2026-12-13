@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -942,7 +943,9 @@ func (h *MonitorHandler) Resume(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, map[string]any{"enabled": true})
 }
 
-// Results returns paginated check results for a monitor.
+// Results returns paginated check results for a monitor, optionally only
+// those of one UTC day (?day=YYYY-MM-DD, echoed as "day"; total then counts
+// that day's results).
 func (h *MonitorHandler) Results(w http.ResponseWriter, r *http.Request) {
 	userID := UserIDFromContext(r.Context())
 
@@ -955,18 +958,58 @@ func (h *MonitorHandler) Results(w http.ResponseWriter, r *http.Request) {
 	limit := queryIntClamped(r, "limit", defaultResultsLimit, 1, maxResultsLimit)
 	offset := queryIntClamped(r, "offset", 0, 0, maxResultsOffset)
 
-	results, total, err := h.store.ListCheckResults(r.Context(), id, userID, limit, offset)
+	// day present (also empty, "day=" or "day") must be a real date in
+	// exactly this form; repeated, the first one counts, as for limit.
+	var day *time.Time
+	if v, ok := r.URL.Query()["day"]; ok {
+		d, err := parseDay(v[0])
+		if err != nil {
+			respondError(w, http.StatusBadRequest, "invalid day: use YYYY-MM-DD")
+			return
+		}
+		day = &d
+	}
+
+	// Ownership first, as Uptime: an unknown id and another user's monitor
+	// get the same 404. Only a storage error is a 500.
+	if _, err := h.store.GetMonitor(r.Context(), id, userID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			respondError(w, http.StatusNotFound, "monitor not found")
+		} else {
+			respondError(w, http.StatusInternalServerError, "failed to list check results")
+		}
+		return
+	}
+
+	results, total, err := h.store.ListCheckResults(r.Context(), id, userID, day, limit, offset)
+	if errors.Is(err, store.ErrMonitorNotFound) { // deleted meanwhile
+		respondError(w, http.StatusNotFound, "monitor not found")
+		return
+	}
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to list check results")
 		return
 	}
 
-	respondJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"results": results,
 		"total":   total,
 		"limit":   limit,
 		"offset":  offset,
-	})
+	}
+	if day != nil {
+		if results == nil {
+			resp["results"] = []model.CheckResult{} // a day without results: []
+		}
+		resp["day"] = day.Format(store.DayFormat)
+	}
+	respondJSON(w, http.StatusOK, resp)
+}
+
+// parseDay parses a UTC calendar day written exactly as YYYY-MM-DD:
+// time.Parse requires the exact digit widths, a real date and no other text.
+func parseDay(s string) (time.Time, error) {
+	return time.Parse(store.DayFormat, s)
 }
 
 // Uptime returns the uptime percentage for a monitor.

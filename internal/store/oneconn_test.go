@@ -295,18 +295,34 @@ func TestEveryStoreMethodWorksWithOneConnection(t *testing.T) {
 			return err
 		}},
 		{"ListCheckResults", func(ctx context.Context) error {
-			rs, _, err := s.ListCheckResults(ctx, mons[0], uid, 10, 0)
+			rs, _, err := s.ListCheckResults(ctx, mons[0], uid, nil, 10, 0)
 			if err != nil {
 				return err
 			}
 			return expect(len(rs) == 10, "%d results", len(rs))
 		}},
 		{"ListCheckResults", func(ctx context.Context) error { // second page, then another user's monitor
-			if _, _, err := s.ListCheckResults(ctx, mons[1], uid, 5, 5); err != nil {
+			if _, _, err := s.ListCheckResults(ctx, mons[1], uid, nil, 5, 5); err != nil {
 				return err
 			}
-			_, _, err := s.ListCheckResults(ctx, mons[0], uid2, 10, 0)
+			_, _, err := s.ListCheckResults(ctx, mons[0], uid2, nil, 10, 0)
 			return expectErr(err)
+		}},
+		{"ListCheckResults", func(ctx context.Context) error { // one day, then a day without results
+			day := now.UTC()
+			rs, total, err := s.ListCheckResults(ctx, mons[1], uid, &day, 5, 0)
+			if err != nil {
+				return err
+			}
+			if err := expect(total > 0 && len(rs) > 0, "day %s: %d of %d", day.Format(DayFormat), len(rs), total); err != nil {
+				return err
+			}
+			empty := time.Date(2001, 2, 3, 0, 0, 0, 0, time.UTC)
+			rs, total, err = s.ListCheckResults(ctx, mons[1], uid, &empty, 5, 0)
+			if err != nil {
+				return err
+			}
+			return expect(total == 0 && len(rs) == 0, "empty day: %d of %d", len(rs), total)
 		}},
 		{"SaveCheckResult", func(ctx context.Context) error { // a failure, then a discarded result
 			down := &model.CheckResult{MonitorID: mons[1], Status: "down", StatusCode: 500, Message: "x", Region: "default", CheckedAt: now}

@@ -150,7 +150,7 @@ func TestUptimeCountsSameAsRaw(t *testing.T) {
 		// the split must still be exact).
 		for _, now := range instants[:2] {
 			edge := now.Add(-24 * time.Hour)
-			d := edge.Format(dayFormat)
+			d := edge.Format(DayFormat)
 			for _, v := range []string{d, d + " 23:59:59", d + "T00:00:00", edge.Format("2006-01-02T15:04:05.999Z"),
 				edge.Format("2006-01-02 15:04:05"), d + "Tzz", d[:8], "x"} {
 				insertRaw(t, s, m.ID, v, uptimeStatuses[rng.Intn(len(uptimeStatuses))])
@@ -268,7 +268,7 @@ func TestUptimeCountsAfterPruning(t *testing.T) {
 	}
 	for _, h := range []int{maxInside + 1, 24 * 40, 24 * 60, 24 * 90} {
 		start := now.Add(-time.Duration(h) * time.Hour)
-		first := start.Format(dayFormat)
+		first := start.Format(DayFormat)
 		var wt, wu int
 		if err := s.db.QueryRow(`SELECT
 			(SELECT COUNT(*) FROM check_results WHERE monitor_id = ?1 AND checked_at >= ?2 AND substr(checked_at, 1, 10) = ?3)
@@ -291,7 +291,7 @@ func TestUptimeCountsAfterPruning(t *testing.T) {
 		}
 		// Once a whole day after the first one was pruned, the rollup has
 		// more than the raw rows left.
-		if first < cutoff.Format(dayFormat) && gt <= lt {
+		if first < cutoff.Format(DayFormat) && gt <= lt {
 			t.Fatalf("%d hours: %d checks, no more than the %d raw rows left", h, gt, lt)
 		}
 	}

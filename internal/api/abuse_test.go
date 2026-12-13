@@ -1080,10 +1080,11 @@ func TestMonitorFreeTextValidation(t *testing.T) {
 type queryStore struct {
 	store.APIStore
 	limit, offset, hours, days int
+	day                        *time.Time
 }
 
-func (q *queryStore) ListCheckResults(_ context.Context, _, _ int64, limit, offset int) ([]model.CheckResult, int, error) {
-	q.limit, q.offset = limit, offset
+func (q *queryStore) ListCheckResults(_ context.Context, _, _ int64, day *time.Time, limit, offset int) ([]model.CheckResult, int, error) {
+	q.limit, q.offset, q.day = limit, offset, day
 	return nil, 0, nil
 }
 
@@ -1131,6 +1132,9 @@ func TestMonitorQueryClamps(t *testing.T) {
 		res := call(h.Results, "/api/v1/monitors/1/results")
 		up := call(h.Uptime, "/api/v1/monitors/1/uptime")
 		daily := call(h.DailyUptime, "/api/v1/monitors/1/uptime/daily")
+		if q.day != nil {
+			t.Fatalf("%q: day %v without a day parameter", tt.query, q.day)
+		}
 		if q.limit != tt.limit || q.offset != tt.offset || q.hours != tt.hours || q.days != tt.days {
 			t.Fatalf("%q: limit %d offset %d hours %d days %d, want %d %d %d %d", tt.query, q.limit, q.offset, q.hours, q.days, tt.limit, tt.offset, tt.hours, tt.days)
 		}

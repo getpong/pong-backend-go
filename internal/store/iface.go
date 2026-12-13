@@ -157,7 +157,11 @@ type APIStore interface {
 	ResumeMonitorWithinLimit(ctx context.Context, id, userID int64, maxEnabled int) error
 
 	// Check results & uptime
-	ListCheckResults(ctx context.Context, monitorID, userID int64, limit, offset int) ([]model.CheckResult, int, error)
+	// ListCheckResults returns a page of the monitor's check results, the
+	// newest first, and the number of results matched; with a non-nil day,
+	// only those of its UTC date (the daily_uptime day). It returns
+	// ErrMonitorNotFound when the monitor is not the user's.
+	ListCheckResults(ctx context.Context, monitorID, userID int64, day *time.Time, limit, offset int) ([]model.CheckResult, int, error)
 	GetUptimePercentage(ctx context.Context, monitorID, userID int64, hours int) (float64, error)
 	// GetDailyUptime returns one entry per UTC day, the oldest first, from
 	// days-1 days ago to today, read from the daily_uptime rollup. It does
